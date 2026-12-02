@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from unittest.mock import ANY, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, MagicMock, Mock, PropertyMock, patch
 
 import pytest
 
@@ -687,10 +687,14 @@ def test_build_command_builds_only_named_apps(tmp_path: Path) -> None:
 
     bench = make_bench(tmp_path)
     bench.create_directories()
+    (bench.sites_path / "assets").mkdir(exist_ok=True)
+    (bench.sites_path / "assets/assets.json").write_text(
+        '{"desk.bundle.js": "/assets/frappe/dist/js/desk.bundle.AAAAAAAA.js"}'
+    )
     hrms = fake_app("hrms")
 
     with (
-        patch("pilot.managers.environment.PythonEnvManager.build_assets_for_app") as mock_build,
+        patch("pilot.managers.python_assets.PythonAssetBuilder.build_app_assets") as mock_build,
         patch.object(bench, "apps", return_value=[fake_app("frappe"), hrms]),
     ):
         BuildCommand(bench, apps=["hrms"]).run()
@@ -702,11 +706,15 @@ def test_build_command_named_apps_with_force_skips_prebuilt(tmp_path: Path) -> N
 
     bench = make_bench(tmp_path)
     bench.create_directories()
+    (bench.sites_path / "assets").mkdir(exist_ok=True)
+    (bench.sites_path / "assets/assets.json").write_text(
+        '{"desk.bundle.js": "/assets/frappe/dist/js/desk.bundle.AAAAAAAA.js"}'
+    )
     hrms = fake_app("hrms")
 
     with (
-        patch("pilot.managers.environment.PythonEnvManager.build_assets") as mock_build_all,
-        patch("pilot.managers.environment.PythonEnvManager.build_assets_for_app") as mock_build,
+        patch("pilot.managers.python_assets.PythonAssetBuilder.build_all_locked") as mock_build_all,
+        patch("pilot.managers.python_assets.PythonAssetBuilder.build_app_assets") as mock_build,
         patch.object(bench, "apps", return_value=[fake_app("frappe"), hrms]),
     ):
         BuildCommand(bench, apps=["hrms"], force=True).run()
@@ -721,7 +729,7 @@ def test_build_command_rejects_unknown_app(tmp_path: Path) -> None:
     bench.create_directories()
 
     with (
-        patch("pilot.managers.environment.PythonEnvManager.build_assets_for_app") as mock_build,
+        patch("pilot.managers.python_assets.PythonAssetBuilder.build_app_assets") as mock_build,
         patch.object(bench, "apps", return_value=[fake_app("frappe")]),
         pytest.raises(BenchError, match="nope"),
     ):
@@ -817,13 +825,22 @@ def test_requirements_installs_js_for_app_with_package_json(tmp_path: Path) -> N
         assert mock_rc.call_args[0][0] == ["yarn", "install"]
 
 
-def test_upgrade_command_performs_upgrade() -> None:
+@pytest.mark.parametrize("is_remote", [False, True])
+def test_upgrade_command_updates_the_connected_vms_first(is_remote: bool) -> None:
     from pilot.commands.admin.upgrade import UpgradeCommand
+    from pilot.core.server import Server
 
-    with patch("pilot.updater.perform_upgrade") as mock_upgrade:
+    calls = Mock()
+    with (
+        patch.object(
+            Server, "agents", new_callable=PropertyMock, return_value=[calls.agent] if is_remote else []
+        ),
+        patch("pilot.updater.perform_upgrade", calls.perform_upgrade),
+    ):
         UpgradeCommand().run()
 
-    mock_upgrade.assert_called_once()
+    expected = ["agent.update_pilot", "perform_upgrade"] if is_remote else ["perform_upgrade"]
+    assert [name for name, *_ in calls.mock_calls] == expected
 
 
 def test_bench_update_apps_raises_on_command_error(tmp_path: Path) -> None:
@@ -1560,3 +1577,32 @@ def test_list_site_apps_marks_apps_the_bench_does_not_have(
     output = capsys.readouterr()
     assert output.out.splitlines() == ["frappe", "commera"]
     assert "commera is not on this bench" in output.err
+
+
+def test_remote_database_command_runs_on_a_host_without_benches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from pilot.core.server import Server
+    from pilot.internal.cli import CliContext, registry
+
+    calls = Mock()
+    monkeypatch.setattr(Server, "setup_remote_database", lambda self, **kwargs: calls.setup(**kwargs))
+    monkeypatch.setattr("sys.stdin", io.StringIO("token\n"))
+    monkeypatch.chdir(tmp_path)
+    parser = registry.build_parser(only="setup")
+    args = parser.parse_args(["setup", "remote-database", "fdaa::3"])
+
+    registry.dispatch(args, parser, CliContext(installation_root=tmp_path))
+
+    assert calls.setup.call_args.kwargs | {"on_progress": None} == {
+        "host": "fdaa::3",
+        "agent_token": "token",
+        "port": 3306,
+        "agent_port": 7781,
+        "admin_user": "pilot",
+        "on_progress": None,
+        "migrate": False,
+        "delete_local_data": False,
+    }
