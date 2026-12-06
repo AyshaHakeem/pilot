@@ -7,15 +7,7 @@ from unittest.mock import patch
 import pytest
 
 from pilot import updater
-from pilot.core.server.monitoring_config import MonitorConfigurator
-
-
-@pytest.fixture(autouse=True)
-def _keep_the_host_monitor_running(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    restarts: list[str] = []
-    monkeypatch.setattr(MonitorConfigurator, "restart", lambda self: restarts.append("restart monitor"))
-    return restarts
-
+from pilot.core.server import Server
 
 FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
@@ -103,10 +95,8 @@ def test_perform_upgrade_routes_to_release_when_not_dev() -> None:
     dev.assert_not_called()
 
 
-def test_perform_upgrade_runs_patches_in_order_then_restarts_the_monitor(
-    _keep_the_host_monitor_running: list[str],
-) -> None:
-    calls = _keep_the_host_monitor_running
+def test_perform_upgrade_runs_patches_in_order_and_restarts_nothing() -> None:
+    calls: list[str] = []
     with (
         patch.object(updater.pilot, "is_dev_build", True),
         patch.object(updater, "_upgrade_dev", side_effect=lambda _on_progress: calls.append("upgrade")),
@@ -114,10 +104,36 @@ def test_perform_upgrade_runs_patches_in_order_then_restarts_the_monitor(
             "pilot.internal.patch_runner.run_patches",
             side_effect=lambda phase, on_progress=None: calls.append(phase),
         ),
+        patch.object(updater.subprocess, "run") as run,
     ):
         updater.perform_upgrade()
 
-    assert calls == ["pre_update", "upgrade", "post_update", "restart monitor"]
+    assert calls == ["pre_update", "upgrade", "post_update"]
+    run.assert_not_called()
+
+
+def test_the_daemon_restarts_in_a_new_process_with_the_new_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Server, "root", Path("/home/frappe/pilot"))
+    with patch.object(updater.subprocess, "run") as run:
+        updater.restart_daemon_with_new_code()
+
+    assert run.call_args.args[0][1:] == ["-P", "-m", "pilot.updater"]
+    assert run.call_args.kwargs["env"]["PYTHONPATH"] == "/home/frappe/pilot"
+
+
+# runpy warns that the package already imported this module, as the test needs.
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_the_updater_without_a_bench_restarts_the_daemon(monkeypatch: pytest.MonkeyPatch) -> None:
+    import runpy
+
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    restarts: list[str] = []
+    monkeypatch.setattr(PilotDaemonService, "restart", lambda self: restarts.append("restart"))
+    monkeypatch.setattr(updater.sys, "argv", ["pilot.updater"])
+    runpy.run_module("pilot.updater", run_name="__main__")
+
+    assert restarts == ["restart"]
 
 
 def test_perform_upgrade_skips_post_update_patches_when_upgrade_fails() -> None:

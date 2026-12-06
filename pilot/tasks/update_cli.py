@@ -14,9 +14,13 @@ class UpdateCliTask(Task):
     command: ClassVar[str] = "update-cli"
 
     def run(self) -> None:
-        """Upgrade Pilot and restart the Admins."""
+        """Upgrade Pilot and restart the Admins. The Pilot daemon restarts last: this task is its child, and needs
+        nothing from it after."""
         self.update()
-        self.restart_admins()
+        try:
+            self.restart_admins()
+        finally:
+            self.restart_daemon()
 
     @step("update", lambda self: f"Update Pilot at {Server().root}", icon="lucide-git-branch")
     def update(self) -> None:
@@ -27,7 +31,8 @@ class UpdateCliTask(Task):
 
     @step("restart-admin", lambda self: "Restart every bench's admin service", icon="lucide-refresh-cw")
     def restart_admins(self) -> None:
-        """Every bench's admin imports Pilot's code, so each would mix old and new modules."""
+        """Every bench's admin imports Pilot's code, so each would mix old and new modules. The Pilot daemon
+        serves a systemd bench's Admin, so its restart covers those."""
         from pilot.core.server import Server
         from pilot.updater import restart_admin_with_new_code
 
@@ -39,6 +44,13 @@ class UpdateCliTask(Task):
                 failed.append(bench_path.name)
         if failed:
             raise BenchError(f"Could not restart the admin of: {', '.join(failed)}")
+
+    @step("restart-daemon", lambda self: "Restart the Pilot daemon", icon="lucide-refresh-cw")
+    def restart_daemon(self) -> None:
+        """The daemon runs the monitor and the systemd benches' Admins on Pilot's code."""
+        from pilot.updater import restart_daemon_with_new_code
+
+        restart_daemon_with_new_code()
 
 
 if __name__ == "__main__":

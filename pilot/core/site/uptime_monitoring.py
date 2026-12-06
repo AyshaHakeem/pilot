@@ -1,7 +1,7 @@
 """Pings every production site's /api/method/ping on its local app server and
-appends the result to that site's bench's uptime log. The shared pilot-monitor
-service (pilot.core.server.monitoring) runs one pass every few seconds, covering
-every sibling bench."""
+appends the result to that site's bench's uptime log. The Pilot daemon's monitor
+(pilot.core.server.monitoring) runs one pass every few seconds, covering every
+sibling bench."""
 
 from __future__ import annotations
 
