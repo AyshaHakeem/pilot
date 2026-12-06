@@ -24,3 +24,8 @@ def drain_streams_on_sigterm() -> None:
         gunicorn_handler(signum, frame)
 
     signal.signal(signal.SIGTERM, handle)
+
+
+def start_draining() -> None:
+    """Mark the Admin as draining, so live event streams end."""
+    _draining.set()

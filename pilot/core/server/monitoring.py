@@ -459,14 +459,14 @@ def send_telemetry() -> None:
     shipper.send_update_events()
 
 
-def run_every(interval: float, job: typing.Callable[[], None]) -> None:
-    """Run job, then wait interval, forever. A failed tick is logged and the next one runs."""
-    while True:
+def run_every(interval: float, job: typing.Callable[[], None], stop: threading.Event) -> None:
+    """Run job, then wait interval, until stop is set. A failed tick is logged and the next one runs."""
+    while not stop.is_set():
         try:
             job()
         except Exception:
             traceback.print_exc()
-        time.sleep(interval)
+        stop.wait(interval)
 
 
 def update_site_rollups() -> None:
@@ -482,19 +482,18 @@ def update_site_rollups() -> None:
                 traceback.print_exc()
 
 
-def main() -> None:
-    """Uptime pings and telemetry get their own threads, so a slow metrics tick cannot delay them."""
-    threading.Thread(
-        target=run_every, args=(UPTIME_INTERVAL, uptime_monitoring.UptimeRunner().run), name="uptime", daemon=True
-    ).start()
-    threading.Thread(
-        target=run_every, args=(ROLLUP_INTERVAL, update_site_rollups), name="rollups", daemon=True
-    ).start()
-    threading.Thread(
-        target=run_every, args=(TELEMETRY_INTERVAL, send_telemetry), name="telemetry", daemon=True
-    ).start()
-    run_every(METRICS_INTERVAL, collect_metrics)
-
-
-if __name__ == "__main__":
-    main()
+def start_monitor_threads(stop: threading.Event) -> list[threading.Thread]:
+    """Start each loop on its own daemon thread, so a slow metrics tick cannot delay the uptime pings."""
+    loops = (
+        ("metrics", METRICS_INTERVAL, collect_metrics),
+        ("uptime", UPTIME_INTERVAL, uptime_monitoring.UptimeRunner().run),
+        ("rollups", ROLLUP_INTERVAL, update_site_rollups),
+        ("telemetry", TELEMETRY_INTERVAL, send_telemetry),
+    )
+    threads = [
+        threading.Thread(target=run_every, args=(interval, job, stop), name=name, daemon=True)
+        for name, interval, job in loops
+    ]
+    for thread in threads:
+        thread.start()
+    return threads
