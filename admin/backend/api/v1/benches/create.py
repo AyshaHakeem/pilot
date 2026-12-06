@@ -181,7 +181,7 @@ def _start_standalone_setup_wizard(new_dir: Path, name: str, new_port: int):
     spawn_env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("WERKZEUG_") and not key.startswith("BENCH_ADMIN_")
+        if not key.startswith("WERKZEUG_")
     }
     spawn_env["PYTHONPATH"] = str(root)
     try:
