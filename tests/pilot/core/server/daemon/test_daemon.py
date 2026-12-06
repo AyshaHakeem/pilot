@@ -116,13 +116,17 @@ def test_an_exit_signal_beats_a_pending_restart_without_cutting_requests(daemon:
     assert daemon.web.socket_closes == 1  # type: ignore[union-attr]
 
 
-def test_a_second_exit_signal_stops_at_once(daemon: PilotDaemon) -> None:
+def test_a_second_exit_signal_stops_at_once(daemon: PilotDaemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daemon, "exit_now", lambda: None)
     daemon.drain(signal.SIGTERM)
     daemon.drain(signal.SIGHUP)
     daemon.drain(signal.SIGINT)
+    daemon.finish()
 
     assert not daemon.restarting.is_set()
     assert daemon.web.stops == [False, True]  # type: ignore[union-attr]
+    # A request busy on its thread does not hold the exit.
+    assert daemon.web.finish_timeouts == []  # type: ignore[union-attr]
 
 
 def test_a_sighup_loses_to_an_exit_signal_that_arrived_during_its_task_check(

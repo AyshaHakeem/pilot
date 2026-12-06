@@ -45,6 +45,8 @@ class PilotDaemon:
         self.traffic = Traffic()
         self.draining = threading.Event()
         self.restarting = threading.Event()
+        # A second exit signal: the requests still on their threads are not waited for.
+        self.stopping_now = threading.Event()
         self.monitor_stop = threading.Event()
         self.monitor_threads: list[threading.Thread] = []
         self.worker_roots: list[Path] = []
@@ -157,7 +159,9 @@ class PilotDaemon:
         is_restart = signal_number == signal.SIGHUP
         if self.draining.is_set():
             if not is_restart:
-                self.web.stop(force=not self.restarting.is_set())
+                if not self.restarting.is_set():
+                    self.stopping_now.set()
+                self.web.stop(force=self.stopping_now.is_set())
                 self.restarting.clear()
                 self.web.close_sockets()
             return
@@ -191,11 +195,13 @@ class PilotDaemon:
     def finish(self) -> None:
         """After the web server returned: re-exec when asked and no task runs, else exit.
 
-        A request still on its thread finishes first. On an exit the process manager's stop timeout
-        bounds the wait; nothing bounds a restart in place, so that one waits the drain time again."""
+        A request still on its thread finishes first, unless a second exit signal came. On an exit the
+        process manager's stop timeout bounds the wait; nothing bounds a restart in place, so that one
+        waits the drain time again."""
         assert self.web is not None, "finish() runs only after serving"
         self.stop_work()
-        self.web.finish_requests(self.drain_seconds if self.restarting.is_set() else None)
+        if not self.stopping_now.is_set():
+            self.web.finish_requests(self.drain_seconds if self.restarting.is_set() else None)
         deadline = time.monotonic() + self.join_seconds
         for thread in self.monitor_threads:
             thread.join(max(0.0, deadline - time.monotonic()))
