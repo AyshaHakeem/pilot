@@ -45,12 +45,7 @@ Pilot builds Admin frontends in a separate directory and publishes index.html af
 
 Supported managers are `systemd` and `supervisor`.
 
-A new bench deploys one bench process and the two redis servers, because
-`[lite_mode] enabled` is the default. Turn lite mode off and the set becomes web,
-socketio, workers, and redis - see [Lite Mode](configuration.md#lite-mode).
-With systemd the Admin is not a bench process: [the Pilot daemon](#the-pilot-daemon) serves it. Supervisor runs it as the bench's `admin` program.
-Supervisor also runs a `schedule` process; systemd's worker pool runs the scheduler itself.
-systemd runs one Frappe `worker-pool` per `[[workers]]` group, so each set of queues keeps its own worker count. A bench with one group has one `worker_pool` unit; a bench with more has `worker_pool_<queues>` units, such as `worker_pool_default` and `worker_pool_long`. The pools share one scheduler, because Frappe's scheduler takes a bench-wide lock. A pool unit sets `KillMode=mixed`, so a stop signals only the pool. The pool then stops each worker once, and a worker finishes its running job before it exits. systemd's default sends SIGTERM to every process, and RQ's job process exits at once on SIGTERM, which lost the running job. systemd still kills what remains after the 90-second stop timeout.
+A new bench deploys one bench process and the two redis servers, because `[lite_mode] enabled` is the default. Turn lite mode off and the set becomes web, socketio, workers, and redis - see [Lite Mode](configuration.md#lite-mode). With systemd the Admin is not a bench process: [the Pilot daemon](#the-pilot-daemon) serves it. Supervisor runs it as the bench's `admin` program. Supervisor also runs a `schedule` process; systemd's worker pool runs the scheduler itself. systemd runs one Frappe `worker-pool` per `[[workers]]` group, so each set of queues keeps its own worker count. A bench with one group has one `worker_pool` unit; a bench with more has `worker_pool_<queues>` units, such as `worker_pool_default` and `worker_pool_long`. The pools share one scheduler, because Frappe's scheduler takes a bench-wide lock. A pool unit sets `KillMode=mixed`, so a stop signals only the pool. The pool then stops each worker once, and a worker finishes its running job before it exits. systemd's default sends SIGTERM to every process, and RQ's job process exits at once on SIGTERM, which lost the running job. systemd still kills what remains after the 90-second stop timeout.
 
 With systemd, the Node socketio process listens on the Unix socket `config/socketio.sock` in the bench, and nginx proxies `/socket.io` to it, so realtime does not answer on a public port. Supervisor, the Python backend, and a Frappe that does not read `FRAPPE_SOCKETIO_UDS` (before v16) keep `socketio_port`. With systemd, nginx tries the socket first and then `socketio_port`, so realtime answers when the realtime process and nginx were configured for different Frappe versions.
 
@@ -124,7 +119,7 @@ A vhost that receives TLS through PROXY protocol v2 uses its local `$scheme` ins
 
 ## Admin Domain
 
-The Admin backend runs behind nginx in production. The public Admin port and the internal Gunicorn port come from `[admin]`.
+The Admin backend runs behind nginx in production. The public Admin port and the internal Admin port come from `[admin]`. With systemd, [the Pilot daemon](#the-pilot-daemon) serves the Admin on the internal port; with supervisor, the bench's `admin` program does.
 
 When using Central or another upstream proxy, keep the local Admin service private and set TLS according to where HTTPS terminates.
 
@@ -132,7 +127,7 @@ When using Central or another upstream proxy, keep the local Admin service priva
 
 [Sandbox](sandbox.md) explains what the sandbox is, which processes run in it and what it does not do. This section lists the systemd directives.
 
-The sandbox runs the bench's workload units (web, socketio, workers, redis and app processes) with `systemd.exec` sandbox directives. It needs `process_manager = "systemd"`, and only a bench with `sandbox = true` under `[production]` uses it. A new bench gets `sandbox = true`, or `false` when it is created for Supervisor. A bench without the setting is not sandboxed; set it to `true` to opt in. When the host cannot run the sandbox, a bench with `sandbox = true` fails to write its units and says so. A Supervisor bench is never sandboxed. Sites reach MariaDB over TCP on `127.0.0.1`, because the sandbox hides the database socket: its `unix_socket` login needs no password. The admin and central bootstrap units stay unsandboxed because the admin runs the nginx and certbot sudo commands.
+The sandbox runs the bench's workload units (web, socketio, workers, redis and app processes) with `systemd.exec` sandbox directives. It needs `process_manager = "systemd"`, and only a bench with `sandbox = true` under `[production]` uses it. A new bench gets `sandbox = true`, or `false` when it is created for Supervisor. A bench without the setting is not sandboxed; set it to `true` to opt in. When the host cannot run the sandbox, a bench with `sandbox = true` fails to write its units and says so. A Supervisor bench is never sandboxed. Sites reach MariaDB over TCP on `127.0.0.1`, because the sandbox hides the database socket: its `unix_socket` login needs no password. The Pilot daemon and the central bootstrap unit stay unsandboxed because the Admin runs the nginx and certbot sudo commands.
 
 | Directives | Effect |
 |---|---|
@@ -195,9 +190,13 @@ A host with a systemd bench runs one long-running Pilot process, the user unit `
 
 The socket unit `pilot.socket` holds every Admin port, so requests wait in its queue while the daemon restarts instead of getting a 502. A request reaches the app that owns the socket it arrived on, never by host name or path. Pilot writes both units from the benches on disk whenever that set changes: production setup and removal, a process manager switch, a bench drop, and `pilot start` or `pilot stop`. `pilot stop` takes the bench's Admin port out of the socket unit until `pilot start` or a reboot. The bench's task worker keeps running.
 
-The daemon is always on. To give memory back it starts itself again in place, with the same PID and the same open sockets, after 5000 requests or when 600 seconds passed without a request after at least one. It never does so while a request or a task is active. On a stop it finishes the requests still running before it leaves, within systemd's stop timeout.
+The daemon is always on. To give memory back it starts itself again in place, with the same PID and the same open sockets, after 5000 requests or when 600 seconds passed without a request after at least one. It never does so while a request or a task is active. On a stop it finishes the requests still running before it leaves, within systemd's stop timeout. A second stop signal makes it exit at once.
 
-Its output goes to `system/logs/pilot.log`, and tracebacks go to `system/logs/pilot.error.log`. Check it with `systemctl --user status pilot.service`. A Pilot upgrade restarts it once, as its last step, to load the new code.
+An Admin that fails to load keeps its port and answers 503. A later request loads it again, at most once every 10 seconds, so a repaired bench serves again without a daemon restart. Each failed load writes its traceback to the daemon's log.
+
+Its log goes to `system/logs/pilot.log`, and the output of a crash goes to `system/logs/pilot.error.log`. It writes no access log, because a request's query string can hold a one-time sign-in token. Check it with `systemctl --user status pilot.service`. A Pilot upgrade restarts it once, as its last step, to load the new code.
+
+The upgrade patch `move_to_pilot_daemon` moves a host from the old per-bench Admin units and the monitor unit to the daemon. It installs uvicorn and a2wsgi into the Admin environment and checks that the environment can import the daemon before it removes the old units. It then starts the daemon, waits for systemd, and fails unless `pilot.service` runs. A supervisor bench gets its supervisord config again, so its `admin` program runs the new command.
 
 A supervisor bench runs the same process for that bench alone (`python -m pilot.core.server.daemon --bench-root <bench>`): its Admin and its task worker, without the monitor.
 

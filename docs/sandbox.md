@@ -23,7 +23,7 @@ The sandbox limits the damage when a running workload is compromised. It does no
 
 The systemd directives behind each row are in [Production](production.md#sandbox).
 
-On a sandboxed bench, Frappe's own log files, such as `frappe.log`, `database.log` and `scheduler.log`, are in `logs/workload/` on disk. The unit output (`web.log`, `admin.log`) and the audit log stay in `logs/`. If `logs/workload` is a link, Pilot refuses to write the units and says so. A bench without the sandbox is unchanged.
+On a sandboxed bench, Frappe's own log files, such as `frappe.log`, `database.log` and `scheduler.log`, are in `logs/workload/` on disk. The unit output, such as `web.log`, and the audit log stay in `logs/`. The Admin of a systemd bench runs in the Pilot daemon, which logs to `system/logs/pilot.log`. If `logs/workload` is a link, Pilot refuses to write the units and says so. A bench without the sandbox is unchanged.
 
 The Admin log viewer lists the files in `logs/` by name and the files in `logs/workload/` as `workload/<name>`. Both show when they have the same name: CLI and Admin runs write Frappe's logs to `logs/`, and the sandboxed workload writes them to `logs/workload/`. It opens each file once, without following a link, and reads only regular files. It does not list a symlink or a named pipe, and it cannot read or download one.
 
