@@ -11,7 +11,6 @@ import pytest
 from pilot.config import AppConfig, BenchConfig, MariaDBConfig, RedisConfig, WorkerConfig, WorkerGroup
 from pilot.core.bench import Bench
 from pilot.exceptions import CommandError, ConfigError
-from pilot.managers.processes.systemd import SystemdProcessManager
 from pilot.managers.redis import RedisManager
 
 
@@ -584,35 +583,6 @@ def test_systemd_write_config_keeps_units_when_a_declaration_is_broken(tmp_path:
     assert existing.exists()
 
 
-def test_systemd_admin_socket_listens_on_internal_port(tmp_path: Path) -> None:
-    from pilot.managers.processes.systemd import SystemdRenderer
-
-    socket_unit = SystemdRenderer("test-bench").render_admin_socket(7001)
-    assert "[Socket]" in socket_unit
-    assert "ListenStream=127.0.0.1:7001" in socket_unit
-    # Independent of the workload target so the admin survives `pilot stop`.
-    assert "WantedBy=default.target" in socket_unit
-    assert "PartOf=" not in socket_unit
-
-
-def test_systemd_admin_service_runs_gunicorn_with_idle_timeout(tmp_path: Path) -> None:
-    mgr = _make_systemd_manager(tmp_path)
-    service = mgr._admin_service_text()
-    assert "admin.backend.wsgi:application" in service
-    # The value must outlive an image builder's pre-snapshot window, so assert the
-    # constant reaches the unit rather than pinning a number here.
-    assert f'Environment="BENCH_ADMIN_IDLE_TIMEOUT={SystemdProcessManager.admin_idle_timeout}"' in service
-    assert SystemdProcessManager.admin_idle_timeout >= 600
-    assert "Requires=test-bench-admin.socket" in service
-    assert "After=test-bench-admin.socket" in service
-    # Re-activation is via the socket, not a systemd restart loop.
-    assert "Restart=no" in service
-    assert "KillMode=process" in service
-    # Not PartOf the target - stopping the workload must not stop the admin.
-    assert "PartOf=" not in service
-    assert "[Install]\nWantedBy=default.target" in service
-
-
 def test_systemd_target_excludes_admin(tmp_path: Path) -> None:
     from pilot.managers.processes.systemd import SystemdRenderer
 
@@ -623,23 +593,36 @@ def test_systemd_target_excludes_admin(tmp_path: Path) -> None:
     assert "test-bench-web.service" in target
 
 
-def test_systemd_generate_config_writes_admin_socket(tmp_path: Path) -> None:
+def test_systemd_write_config_writes_no_admin_units(tmp_path: Path) -> None:
     from pilot.managers.processes.local import ProcessDefinition
 
     mgr = _make_systemd_manager(tmp_path)
     mgr.systemd_conf_dir.mkdir(parents=True, exist_ok=True)
-    fake_defs = [
-        ProcessDefinition("web", ["/env/bin/python", "serve"], tmp_path / "logs" / "web.log"),
-        ProcessDefinition("admin", ["/env/bin/python", "-m", "admin"], tmp_path / "logs" / "admin.log"),
-    ]
+    (mgr.systemd_conf_dir / "test-bench-admin.service").write_text("[Service]\n")
+    (mgr.systemd_conf_dir / "test-bench-admin.socket").write_text("[Socket]\n")
+    fake_defs = [ProcessDefinition("web", ["/env/bin/python", "serve"], tmp_path / "logs" / "web.log")]
     with (
-        patch("pilot.managers.environment.AdminEnvManager"),
+        patch("pilot.managers.processes.systemd.AdminEnvManager"),
         patch.object(mgr, "_prod_process_definitions", return_value=fake_defs),
     ):
         mgr.write_config()
-    assert (mgr.systemd_conf_dir / "test-bench-admin.socket").exists()
-    assert (mgr.systemd_conf_dir / "test-bench-admin.service").exists()
-    assert (mgr.bench.config_path / "admin-gunicorn.conf.py").exists()
+
+    assert (mgr.systemd_conf_dir / "test-bench-web.service").exists()
+    assert not (mgr.systemd_conf_dir / "test-bench-admin.service").exists()
+    assert not (mgr.systemd_conf_dir / "test-bench-admin.socket").exists()
+    assert not (mgr.bench.config_path / "admin-gunicorn.conf.py").exists()
+
+
+def test_only_a_supervisor_bench_has_an_admin_process(tmp_path: Path) -> None:
+    from pilot.managers.processes.definitions import ProcessDefinitionBuilder
+
+    bench = make_bench(tmp_path)
+    builder = ProcessDefinitionBuilder(bench, bench.env_path / "bin" / "python", watch_admin_js=False)
+
+    bench.config.production.process_manager = "systemd"
+    assert "admin" not in [pd.name for pd in builder.prod_process_definitions()]
+    bench.config.production.process_manager = "supervisor"
+    assert "admin" in [pd.name for pd in builder.prod_process_definitions()]
 
 
 def test_systemd_is_running_true_when_systemctl_exits_zero(tmp_path: Path) -> None:
@@ -889,67 +872,157 @@ def test_supervised_reload_workers_noop_when_not_running() -> None:
     assert fake.calls == []
 
 
-def _admin_activation(tmp_path: Path, monkeypatch, socket_active: bool, service_changed: bool, socket_changed: bool):
-    """The systemctl calls `pilot start` makes for the admin."""
+@pytest.fixture
+def daemon_calls(monkeypatch) -> list[str]:
+    """The calls the systemd manager makes on the Pilot daemon."""
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        PilotDaemonService, "start_admin", lambda self, name: calls.append(f"start_admin:{name}")
+    )
+    monkeypatch.setattr(
+        PilotDaemonService, "stop_admin", lambda self, name: calls.append(f"stop_admin:{name}")
+    )
+    monkeypatch.setattr(
+        PilotDaemonService, "sync", lambda self, restart=False: calls.append(f"sync:{restart}")
+    )
+    monkeypatch.setattr(PilotDaemonService, "restart", lambda self: calls.append("restart"))
+    return calls
+
+
+def _no_systemctl(monkeypatch) -> list[list[str]]:
     import subprocess
     from types import SimpleNamespace
 
+    systemctl: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        systemctl.append(argv)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        "pilot.managers.processes.systemd.run_command", lambda argv, **kwargs: systemctl.append(argv)
+    )
+    return systemctl
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [
+        ("start", ["start_admin:test-bench", "sync:False"]),
+        ("stop", ["stop_admin:test-bench", "sync:False"]),
+        ("restart", ["restart"]),
+    ],
+)
+def test_an_admin_action_goes_to_the_pilot_daemon(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str], action: str, expected: list[str]
+) -> None:
+    from pilot.managers.processes.base import UnitGroup
+
+    systemctl = _no_systemctl(monkeypatch)
+
+    _make_systemd_manager(tmp_path).apply_unit_action(action, UnitGroup.ADMIN)
+
+    assert daemon_calls == expected
+    assert systemctl == []
+
+
+def test_the_admin_runs_while_the_daemon_serves_it(tmp_path: Path, monkeypatch) -> None:
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    monkeypatch.setattr(PilotDaemonService, "is_admin_served", lambda self, name: name == "test-bench")
+
+    assert _make_systemd_manager(tmp_path).is_admin_running() is True
+
+
+def test_wake_admin_syncs_the_daemon_and_keeps_a_stopped_admin_stopped(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
+    _no_systemctl(monkeypatch)
+
+    _make_systemd_manager(tmp_path).wake_admin()
+
+    assert daemon_calls == ["sync:False"]
+
+
+def test_install_config_serves_the_admin_from_the_daemon_last(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
     mgr = _make_systemd_manager(tmp_path)
-    mgr.admin_service_changed = service_changed
-    mgr.admin_socket_changed = socket_changed
-    calls: list[list[str]] = []
+    systemctl = _no_systemctl(monkeypatch)
+    monkeypatch.setattr(type(mgr), "link_units", lambda self: {"test-bench.target"})
+    monkeypatch.setattr(type(mgr), "_ensure_linger", staticmethod(lambda: None))
+    monkeypatch.setattr(type(mgr), "_activate_sockets", lambda self, env: daemon_calls.append("sockets"))
 
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        return SimpleNamespace(returncode=0 if socket_active else 3)
+    mgr.install_config()
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr("pilot.managers.processes.systemd.run_command", lambda argv, **kwargs: calls.append(argv))
-    monkeypatch.setattr(type(mgr), "user_unit_dir", tmp_path)
-    (tmp_path / mgr._unit_name("admin")).touch()
-
-    mgr._control_admin("start", {})
-    return [call[2:] for call in calls if call[2] != "is-active"]
+    assert daemon_calls == ["sockets", "start_admin:test-bench", "sync:False"]
+    assert not any("admin" in " ".join(argv) for argv in systemctl)
 
 
-def test_start_leaves_a_listening_unchanged_admin_alone(tmp_path: Path, monkeypatch) -> None:
-    """Restarting the socket drops queued requests, which nginx turns into 502s."""
-    calls = _admin_activation(tmp_path, monkeypatch, socket_active=True, service_changed=False, socket_changed=False)
-
-    assert calls == []
-
-
-def test_a_changed_admin_service_restarts_behind_its_socket(tmp_path: Path, monkeypatch) -> None:
-    calls = _admin_activation(tmp_path, monkeypatch, socket_active=True, service_changed=True, socket_changed=False)
-
-    assert ["restart", "test-bench-admin.service"] in calls
-    assert not any("test-bench-admin.socket" in call for call in calls)
-
-
-def test_an_idle_admin_socket_is_activated(tmp_path: Path, monkeypatch) -> None:
-    calls = _admin_activation(tmp_path, monkeypatch, socket_active=False, service_changed=False, socket_changed=False)
-
-    assert ["restart", "test-bench-admin.socket"] in calls
-
-
-def test_enable_admin_at_boot_enables_the_admin_service(tmp_path: Path, monkeypatch) -> None:
+def test_start_workload_serves_the_admin_after_the_workload_starts(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
     mgr = _make_systemd_manager(tmp_path)
-    calls: list[list[str]] = []
-    monkeypatch.setattr("pilot.managers.processes.systemd.run_command", lambda argv, **kwargs: calls.append(argv))
+    monkeypatch.setattr(type(mgr), "write_config", lambda self: daemon_calls.append("write"))
+    monkeypatch.setattr(type(mgr), "install_units", lambda self: daemon_calls.append("units"))
+    monkeypatch.setattr(
+        "pilot.managers.processes.systemd.run_command",
+        lambda argv, **kwargs: daemon_calls.append(" ".join(argv[2:])),
+    )
 
-    mgr.enable_admin_at_boot()
+    mgr.start_workload()
 
-    assert calls == [["systemctl", "--user", "enable", "test-bench-admin.service"]]
+    assert daemon_calls == ["write", "units", "start test-bench.target", "start_admin:test-bench", "sync:False"]
 
 
-def test_wake_admin_starts_the_admin_service_without_waiting(tmp_path: Path, monkeypatch) -> None:
+def test_link_units_reaps_the_old_admin_units(tmp_path: Path, monkeypatch) -> None:
+    from pilot.managers.processes.local import ProcessDefinition
+
     mgr = _make_systemd_manager(tmp_path)
-    calls: list[list[str]] = []
-    monkeypatch.setattr("pilot.managers.processes.systemd.run_command", lambda argv, **kwargs: calls.append(argv))
+    systemctl = _no_systemctl(monkeypatch)
+    user_units = tmp_path / "user-units"
+    user_units.mkdir()
+    monkeypatch.setattr(type(mgr), "user_unit_dir", user_units)
+    mgr.systemd_conf_dir.mkdir(parents=True)
+    for name in (
+        "test-bench-web.service",
+        "test-bench.target",
+        "test-bench-admin.service",
+        "test-bench-admin.socket",
+    ):
+        (mgr.systemd_conf_dir / name).touch()
+        (user_units / name).symlink_to(mgr.systemd_conf_dir / name)
+    monkeypatch.setattr(
+        type(mgr),
+        "_installed_bench_units",
+        lambda self: {"test-bench-web.service", "test-bench-admin.service", "test-bench-admin.socket"},
+    )
+    web = ProcessDefinition("web", ["/env/bin/python", "serve"], tmp_path / "logs" / "web.log")
 
-    mgr.wake_admin()
+    with patch.object(mgr, "_prod_process_definitions", return_value=[web]):
+        units = mgr.link_units()
 
-    assert calls == [["systemctl", "--user", "start", "--no-block", "test-bench-admin.service"]]
+    assert units == {"test-bench-web.service", "test-bench.target"}
+    for unit in ("test-bench-admin.service", "test-bench-admin.socket"):
+        assert ["systemctl", "--user", "stop", unit] in systemctl
+        assert ["systemctl", "--user", "disable", unit] in systemctl
+        assert not (user_units / unit).is_symlink()
+    assert (user_units / "test-bench-web.service").is_symlink()
+
+
+def test_remove_units_marks_the_admin_stopped_and_leaves_the_sync_to_the_caller(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
+    mgr = _make_systemd_manager(tmp_path)
+    _no_systemctl(monkeypatch)
+    monkeypatch.setattr(type(mgr), "user_unit_dir", tmp_path / "user-units")
+
+    mgr.remove_units()
+
+    assert daemon_calls == ["stop_admin:test-bench"]
 
 
 def test_supervisor_starts_again_after_a_reboot(tmp_path: Path, monkeypatch) -> None:
@@ -970,3 +1043,21 @@ def test_supervisor_starts_again_after_a_reboot(tmp_path: Path, monkeypatch) -> 
 
     manager.shutdown()
     assert not any(line.startswith("@reboot") for line in crontab)
+
+
+def test_the_supervisor_admin_program_runs_the_pilot_daemon_for_the_bench(tmp_path: Path) -> None:
+    from pilot.core.server import Server
+    from pilot.managers.environment import AdminEnvManager
+    from pilot.managers.processes.supervisor import SupervisorProcessManager
+
+    bench = make_bench(tmp_path)
+    bench.config.production.process_manager = "supervisor"
+
+    config = SupervisorProcessManager(bench).get_config_text()
+
+    program = config.split("[program:test-bench-admin]\n")[1].split("\n\n")[0]
+    python = AdminEnvManager(Server().root).python
+    assert f"command={python} -m pilot.core.server.daemon --bench-root {bench.path}\n" in program
+    assert "[group:test-bench-admin]\nprograms=test-bench-admin\n" in config
+    assert "gunicorn" not in program
+    assert "BENCH_ADMIN" not in program

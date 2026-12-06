@@ -834,6 +834,23 @@ def test_upgrade_command_performs_upgrade() -> None:
     mock_upgrade.assert_called_once()
 
 
+def test_upgrade_command_restarts_the_daemon_when_the_admin_restart_fails(tmp_path: Path) -> None:
+    import subprocess
+
+    from pilot.commands.admin.upgrade import UpgradeCommand
+
+    failure = subprocess.CalledProcessError(1, ["python"])
+    with (
+        patch("pilot.updater.perform_upgrade"),
+        patch("pilot.updater.restart_admin_with_new_code", side_effect=failure),
+        patch("pilot.updater.restart_daemon_with_new_code") as restart_daemon,
+        pytest.raises(subprocess.CalledProcessError),
+    ):
+        UpgradeCommand(bench=make_bench(tmp_path)).run()
+
+    restart_daemon.assert_called_once_with()
+
+
 def test_bench_update_apps_raises_on_command_error(tmp_path: Path) -> None:
     from pilot.exceptions import CommandError, MigrateError
 

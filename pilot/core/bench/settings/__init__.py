@@ -242,7 +242,7 @@ class BenchSettings:
 
     @staticmethod
     def restart_systemd(manager: "SystemdProcessManager") -> bool:
-        """Relink the units and restart every process but admin; False when nothing runs."""
+        """Relink the units and restart every process; False when nothing runs. The Pilot daemon serves the Admin."""
         if not manager.is_running():
             return False
         env = manager._systemctl_env()
@@ -256,7 +256,7 @@ class BenchSettings:
         )
         # The web port may have changed, and the socket keeps its old one until it restarts.
         manager.reopen_sockets()
-        definitions = [process for process in manager._prod_process_definitions() if process.name != "admin"]
+        definitions = manager._prod_process_definitions()
         if not definitions:
             return False
         manager.restart_processes(definitions)

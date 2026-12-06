@@ -139,10 +139,10 @@ def _start_production_setup_wizard(new_dir: Path, name: str, admin_domain: str):
         with Privileges.without_prompts():
             bench = Bench(new_dir)
             DomainRouteProvider(bench).register(admin_domain, admin_domain)
-            pm = _process_manager(bench)
-            pm.start_admin()
             NginxManager(bench).publish_config()
             server_ip = DomainRouteProvider._server_ip()
+            # Last: a systemd bench's Admin start syncs the Pilot daemon, which may restart the one serving this.
+            _process_manager(bench).start_admin()
     except Exception as exc:
         return error_response(
             "bench_start_failed",
@@ -181,7 +181,7 @@ def _start_standalone_setup_wizard(new_dir: Path, name: str, new_port: int):
     spawn_env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("WERKZEUG_") and not key.startswith("BENCH_ADMIN_")
+        if not key.startswith("WERKZEUG_")
     }
     spawn_env["PYTHONPATH"] = str(root)
     try:

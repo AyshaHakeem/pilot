@@ -34,11 +34,7 @@ def _systemctl_value(unit: str, prop: str) -> str:
 
 def _workload_units(bench_root: Path) -> list[str]:
     services = sorted((bench_root / "config" / "services").glob("*.service"))
-    return [
-        path.name
-        for path in services
-        if not path.name.endswith(("-admin.service", "-central-bootstrap.service"))
-    ]
+    return [path.name for path in services if not path.name.endswith("-central-bootstrap.service")]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -98,11 +94,6 @@ def test_every_workload_unit_runs_sandboxed(sandboxed: Path) -> None:
         assert "Seccomp:\t2" in status, unit
 
 
-def test_the_admin_unit_is_not_sandboxed(sandboxed: Path) -> None:
-    admin = next((sandboxed / "config" / "services").glob("*-admin.service"))
-    assert "NoNewPrivileges" not in admin.read_text()
-
-
 def test_the_web_process_mounts_a_tmpfs_over_the_benches_directory(sandboxed: Path) -> None:
     web = next(unit for unit in _workload_units(sandboxed) if unit.endswith("-web.service"))
     mountinfo = Path(f"/proc/{_systemctl_value(web, 'MainPID')}/mountinfo").read_text().splitlines()
@@ -159,7 +150,7 @@ def run_sandboxed(sandboxed: Path):
         "systemd-run --user --pipe true",
         "touch {bench}/config/services/escape.service",
         "echo x >> {bench}/config/services/*-web.service",
-        "echo x >> {bench}/config/admin-gunicorn.conf.py",
+        "echo x >> {bench}/config/gunicorn.conf.py",
         "mkdir {bench}/config/nginx/planted",
         "mkdir {bench}/config/letsencrypt/planted",
         "cat {bench}/bench.toml",

@@ -47,9 +47,8 @@ def update_available() -> tuple[bool, str | None]:
 
 
 def perform_upgrade(on_progress: Progress = lambda message: None) -> None:
-    """Update the Pilot code in place and restart the monitor. Restarting the admin service is
-    the caller's job."""
-    from pilot.core.server.monitoring_config import MonitorConfigurator
+    """Update the Pilot code in place. The caller then restarts what runs it, last: each bench's Admin with
+    `restart_admin_with_new_code`, then the Pilot daemon with `restart_daemon_with_new_code`."""
     from pilot.internal.patch_runner import run_patches
 
     run_patches("pre_update", on_progress=on_progress)
@@ -58,26 +57,40 @@ def perform_upgrade(on_progress: Progress = lambda message: None) -> None:
     else:
         _upgrade_release(on_progress)
     run_patches("post_update", on_progress=on_progress)
-    # The monitor runs for the life of the host, so it keeps the old modules until restarted.
-    MonitorConfigurator().restart()
 
 
-def restart_admin_with_new_code(bench_path: Path) -> None:
-    """Restart the admin service from a new process, because this process still holds the old modules."""
+def run_with_new_code(module: str, *arguments: str) -> None:
+    """Run a Pilot module in a new process, because this process still holds the old modules."""
     from pilot.core.server import Server
 
     env = {**os.environ, "PYTHONPATH": str(Server().root)}
     # -P: PYTHONPATH finds Pilot, not the caller's working directory, which may be a bench's sites/.
-    subprocess.run([sys.executable, "-P", "-m", "pilot.updater", str(bench_path)], check=True, env=env)
+    subprocess.run([sys.executable, "-P", "-m", module, *arguments], check=True, env=env)
+
+
+def restart_admin_with_new_code(bench_path: Path) -> None:
+    """Restart the bench's Admin from a new process, which holds the new code."""
+    run_with_new_code("pilot.updater", str(bench_path))
+
+
+def restart_daemon_with_new_code() -> None:
+    """Restart the Pilot daemon from a new process, which holds the new code. One restart serves the new code to
+    the monitor and every systemd bench's Admin. A task the daemon runs outlives it."""
+    run_with_new_code("pilot.updater")
 
 
 def restart_admin(bench_path: Path) -> None:
-    """Restart a managed admin service. `pilot start` must be restarted by the operator."""
+    """Restart a bench's Admin that the Pilot daemon does not serve. `pilot start` must be restarted by the
+    operator."""
     from pilot.core.bench import Bench
     from pilot.managers.processes.base import ManagedProcessManager
     from pilot.managers.processes.local import ProcessManager
 
-    manager = ProcessManager.detect_running(Bench(bench_path))
+    bench = Bench(bench_path)
+    if bench.config.production.process_manager == "systemd":
+        print("The Pilot daemon serves the admin here; its restart runs the new version.")
+        return
+    manager = ProcessManager.detect_running(bench)
     if not isinstance(manager, ManagedProcessManager):
         print("`pilot start` runs the admin here. Restart it to run the new version.")
         return
@@ -183,6 +196,12 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-# An older Pilot runs this module after it updates, so keep this command line stable.
+# An older Pilot runs this module with a bench path after it updates, so keep that command line stable. Without
+# one it restarts the daemon.
 if __name__ == "__main__":
-    restart_admin(Path(sys.argv[1]))
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    if len(sys.argv) > 1:
+        restart_admin(Path(sys.argv[1]))
+    else:
+        PilotDaemonService().restart()

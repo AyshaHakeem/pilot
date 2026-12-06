@@ -116,7 +116,7 @@ def test_inactive_web_is_left_to_its_socket(bench) -> None:
 def test_restart_keeps_the_web_socket_open(bench, is_running, argv) -> None:
     """A target restart closes the socket too, which resets the requests waiting in it."""
     manager = SystemdProcessManager(bench)
-    names = ["web", "admin", "redis_cache", "redis_queue"]
+    names = ["web", "redis_cache", "redis_queue"]
     definitions = [MagicMock() for _ in names]
     for definition, name in zip(definitions, names, strict=True):
         definition.name = name
@@ -227,6 +227,7 @@ def test_the_target_config_must_build_before_the_old_manager_stops(
         patch.multiple(ProductionSetup, **dict.fromkeys(steps, MagicMock())),
         patch.object(ProductionSetup, "_installed_manager", return_value=old),
         patch.object(ProductionSetup, "_migrate_from") as migrate,
+        patch.object(ProductionSetup, "admin_startup_settings", (False, False, None)),
         patch.object(bench.config, "validate"),
         patch.object(BenchProcesses, "active_apps", new_callable=PropertyMock, return_value={"mail"}),
         pytest.raises(error),
@@ -240,7 +241,7 @@ def test_systemd_start_links_units_an_upgrade_added(bench) -> None:
     manager = SystemdProcessManager(bench)
     with (
         patch.object(manager, "write_config"),
-        patch.object(manager, "install_config") as install,
+        patch.object(manager, "install_units") as install,
         patch.object(manager, "apply_unit_action"),
     ):
         manager.start_workload()

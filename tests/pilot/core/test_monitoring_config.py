@@ -1,46 +1,19 @@
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from pilot.core.server.daemon.service import PilotDaemonService
 from pilot.core.server.monitoring_config import MonitorConfigurator
 
 
-def test_monitor_install_is_idempotent(tmp_path: Path) -> None:
-    unit_dir = tmp_path / "user_units"
-    with (
-        patch("pilot.core.server.Server.root", tmp_path),
-        patch("pilot.managers.systemd_user.user_unit_dir", return_value=unit_dir),
-        patch("pilot.managers.systemd_user.run_command"),
-        patch("pilot.managers.environment.AdminEnvManager"),
-    ):
-        configurator = MonitorConfigurator()
-        configurator.install()
-        with patch("pilot.core.server.monitoring_config.install_user_service") as install:
-            configurator.install()
-        install.assert_not_called()
+def test_monitor_install_makes_sure_the_daemon_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    syncs: list[bool] = []
+    monkeypatch.setattr(PilotDaemonService, "sync", lambda self, restart=False: syncs.append(restart))
 
-    unit = (unit_dir / "pilot-monitor.service").read_text()
-    assert "Type=simple" in unit
-    assert "Restart=always" in unit
-    assert not (unit_dir / "pilot-monitor.timer").exists()
+    MonitorConfigurator().install()
 
-
-def test_monitor_install_rewrites_and_restarts_an_outdated_unit(tmp_path: Path) -> None:
-    unit_dir = tmp_path / "user_units"
-    with (
-        patch("pilot.core.server.Server.root", tmp_path),
-        patch("pilot.managers.systemd_user.user_unit_dir", return_value=unit_dir),
-        patch("pilot.managers.systemd_user.run_command"),
-        patch("pilot.core.server.monitoring_config.run_command") as run_command,
-        patch("pilot.managers.environment.AdminEnvManager"),
-    ):
-        configurator = MonitorConfigurator()
-        configurator.install()
-        run_command.assert_not_called()
-        (tmp_path / "system" / "monitor" / "pilot-monitor.service").write_text("[Service]\nType=oneshot\n")
-        configurator.install()
-
-    assert "Type=simple" in (unit_dir / "pilot-monitor.service").read_text()
-    assert run_command.call_args.args[0][-2:] == ["restart", "pilot-monitor.service"]
+    assert syncs == [False]
 
 
 def test_site_storage_install_is_idempotent(tmp_path: Path) -> None:

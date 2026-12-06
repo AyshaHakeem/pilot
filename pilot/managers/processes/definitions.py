@@ -90,9 +90,15 @@ class ProcessDefinitionBuilder:
         self.watch_admin_js = watch_admin_js
 
     def prod_process_definitions(self) -> list[ProcessDefinition]:
-        """The production processes: workload, Redis and Admin."""
+        """The production processes: workload, Redis and Admin. Under systemd the Pilot daemon serves
+        the Admin, so the bench has no Admin process of its own."""
+        return self.get_definitions(self.bench.config.production.process_manager != "systemd")
+
+    def get_definitions(self, has_admin: bool) -> list[ProcessDefinition]:
+        """The workload, the Admin when asked, Redis and the app processes."""
         defs = [
             *self.workload_definitions(),
+            *([self.admin_definition()] if has_admin else []),
             self.redis_definition("redis_cache", "redis_cache.conf"),
             self.redis_definition("redis_queue", "redis_queue.conf"),
         ]
@@ -104,32 +110,21 @@ class ProcessDefinitionBuilder:
         """The web, realtime and worker processes."""
         if self.bench.is_lite_mode:
             # web, realtime and jobs all live in the one lite process.
-            return [self.web_definition(), self.admin_definition()]
+            return [self.web_definition()]
         if self.bench.config.production.process_manager == "systemd":
-            return [
-                self.web_definition(),
-                self.socketio_definition(),
-                self.admin_definition(),
-                *self.worker_pool_definitions(),
-            ]
+            return [self.web_definition(), self.socketio_definition(), *self.worker_pool_definitions()]
         worker_defs = [
             pd
             for group in self.bench.config.workers.groups
             for pd in self.worker_definitions(",".join(group.queues), group.count)
         ]
-        return [
-            self.web_definition(),
-            self.socketio_definition(),
-            self.admin_definition(),
-            *worker_defs,
-            self.schedule_definition(),
-        ]
+        return [self.web_definition(), self.socketio_definition(), *worker_defs, self.schedule_definition()]
 
     def process_definitions(self) -> list[ProcessDefinition]:
         """The dev runner's processes. With the Admin disabled, neither the Admin nor its
         UI dev server runs. Each linked app with a `dev` script runs that script."""
         has_admin = self.bench.config.admin.enabled
-        defs = [self.to_dev(pd) for pd in self.prod_process_definitions() if has_admin or pd.name != "admin"]
+        defs = [self.to_dev(pd) for pd in self.get_definitions(has_admin)]
         if self.bench.config.watch_apps_js:
             defs.append(self.watch_definition())
         if has_admin and self.watch_admin_js:
@@ -374,23 +369,22 @@ class ProcessDefinitionBuilder:
         )
 
     def admin_definition(self) -> ProcessDefinition:
-        """The Admin process."""
+        """The Admin process: the Pilot daemon in bench form, serving this bench's Admin and task worker."""
         from pilot.core.server import Server
 
         root = Server().root
-        admin = AdminEnvManager(root)
         return ProcessDefinition(
             name="admin",
             argv=[
-                str(admin.gunicorn),
-                "-c",
-                str(self.bench.config_path / "admin-gunicorn.conf.py"),
-                "admin.backend.wsgi:application",
+                str(AdminEnvManager(root).python),
+                "-m",
+                "pilot.core.server.daemon",
+                "--bench-root",
+                str(self.bench.path),
             ],
             log_file=self.bench.logs_path / "admin.log",
             env={
                 **self.python_env(),
-                "BENCH_ADMIN_ROOT": str(self.bench.path),
                 "PYTHONPATH": str(root),
                 "MALLOC_ARENA_MAX": "2",
             },

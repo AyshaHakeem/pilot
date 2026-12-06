@@ -10,6 +10,7 @@ from pilot.core.site.login import origin
 from pilot.exceptions import BenchError
 
 if TYPE_CHECKING:
+    from pilot.config.route import RoutePolicy
     from pilot.core.bench import Bench
     from pilot.managers.processes.base import ManagedProcessManager
 
@@ -43,6 +44,7 @@ class ProductionSetup:
         self._resolve_target()
         self._require_production_inputs()
         self._check_admin_domain()
+        admin_settings = self.admin_startup_settings
         self._register_admin_domain()
         try:
             self.bench.config.validate()
@@ -77,6 +79,7 @@ class ProductionSetup:
         # The switch is committed; free the old hostname at the provider.
         self._release_previous_admin_domain()
         self.bench.configure_site_embeds()
+        self._sync_pilot_daemon(old_pm, admin_settings)
         self._report_summary(on_progress)
 
     def _resolve_target(self) -> None:
@@ -158,7 +161,32 @@ class ProductionSetup:
         else:
             from pilot.managers.processes.systemd import SystemdProcessManager
 
-            SystemdProcessManager(self.bench).remove_units()
+            manager = SystemdProcessManager(self.bench)
+            manager.remove_units()
+            # supervisord binds the Admin port next, so the daemon lets go of it first. Setup runs in a
+            # CLI or task process, never in the daemon, so it can wait.
+            manager.daemon.sync(wait=True)
+
+    @property
+    def admin_startup_settings(self) -> tuple[bool, bool, RoutePolicy | None]:
+        """What the Admin reads from bench.toml once, when it starts, for its proxy peers and cookie flag."""
+        from pilot.config import BenchConfig
+
+        config = BenchConfig.read(self.bench.path, validate=False)
+        return config.production.enabled, config.admin.tls, config.admin.route
+
+    def _sync_pilot_daemon(
+        self, old_pm: str | None, admin_settings: tuple[bool, bool, RoutePolicy | None]
+    ) -> None:
+        """Bring the Pilot daemon in line with bench.toml, which is final only now. The daemon restarts when
+        the bench leaves systemd, as it runs the task worker of each systemd bench it started with, and when
+        it serves the bench's Admin and the settings that Admin read at start changed."""
+        from pilot.core.server.daemon.service import PilotDaemonService
+
+        is_systemd = self.bench.config.production.process_manager == "systemd"
+        leaves_systemd = old_pm == "systemd" and not is_systemd
+        has_new_settings = is_systemd and admin_settings != self.admin_startup_settings
+        PilotDaemonService().sync(restart=leaves_systemd or has_new_settings)
 
     def _setup_monitoring(self) -> None:
         """Install the monitoring, storage and uptime timers."""
