@@ -19,6 +19,8 @@ class UpgradeCommand(Command):
         from pilot.updater import perform_upgrade, restart_admin_with_new_code, restart_daemon_with_new_code
 
         perform_upgrade(on_progress=self.report)
-        if self.bench:
-            restart_admin_with_new_code(self.bench.path)
-        restart_daemon_with_new_code()
+        try:
+            if self.bench:
+                restart_admin_with_new_code(self.bench.path)
+        finally:
+            restart_daemon_with_new_code()
