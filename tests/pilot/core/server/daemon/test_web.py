@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import logging
 import os
 import socket
 import threading
@@ -12,6 +13,7 @@ import pytest
 from a2wsgi import WSGIMiddleware
 
 from pilot.core.server.daemon.web import (
+    AdminApp,
     ASGIApp,
     DisconnectWatch,
     Listener,
@@ -159,6 +161,56 @@ def test_forwarded_for_does_not_change_the_client_address() -> None:
 
     assert admin == (200, "admin 127.0.0.1")
     assert other == (200, "other 127.0.0.1")
+
+
+def test_a_query_string_never_reaches_the_log(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    with serving({"admin": WSGIMiddleware(admin_app)}) as ports:
+        assert get(ports["admin"], "/?sid=one-time-token")[0] == 200
+
+    assert "one-time-token" not in caplog.text
+
+
+class Repairable:
+    """create_app for a bench whose Admin fails to load until it is repaired."""
+
+    def __init__(self) -> None:
+        self.is_repaired = False
+        self.loads = 0
+
+    def __call__(self, bench_root):
+        self.loads += 1
+        if not self.is_repaired:
+            raise RuntimeError("broken bench.toml")
+        return admin_app
+
+
+@pytest.fixture
+def repairable(monkeypatch: pytest.MonkeyPatch) -> Repairable:
+    create_app = Repairable()
+    monkeypatch.setattr("admin.backend.app.create_app", create_app)
+    monkeypatch.setattr(
+        "admin.backend.central_bootstrap.install_central_bootstrap_watcher", lambda app, bench_root: None
+    )
+    return create_app
+
+
+def test_an_admin_that_fails_to_load_answers_503_and_serves_once_repaired(
+    tmp_path, repairable: Repairable, caplog: pytest.LogCaptureFixture
+) -> None:
+    admin = AdminApp("one", tmp_path, threads=1)
+    assert "the Admin of one failed to load" in caplog.text and "broken bench.toml" in caplog.text
+
+    with serving({"admin": admin}) as ports:
+        broken = get(ports["admin"])
+        repairable.is_repaired = True
+        too_soon = get(ports["admin"])
+        admin.retry_seconds = 0
+        repaired = get(ports["admin"])
+
+    assert broken == too_soon == (503, "Admin Unavailable")
+    assert repaired == (200, "admin 127.0.0.1")
+    assert repairable.loads == 2
 
 
 def test_a_wsgi_stream_arrives_in_chunks() -> None:

@@ -72,16 +72,68 @@ class SocketRouter:
         app = self.apps.get(server[1]) if server else None
         with self.traffic.track():
             if app is None:
-                await send_not_found(send)
+                await send_status(send, 404, b"Not Found")
             else:
                 await app(scope, receive, send)
 
 
-async def send_not_found(send: Callable) -> None:
-    """Answer 404."""
-    headers = [(b"content-type", b"text/plain"), (b"content-length", b"9")]
-    await send({"type": "http.response.start", "status": 404, "headers": headers})
-    await send({"type": "http.response.body", "body": b"Not Found"})
+async def send_status(send: Callable, status: int, body: bytes) -> None:
+    """Answer with a plain text status."""
+    headers = [(b"content-type", b"text/plain"), (b"content-length", str(len(body)).encode())]
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class AdminApp:
+    """A bench's Admin on a pool of threads. While it fails to load it answers 503, and a request loads
+    it again at most once every `retry_seconds`, so a repaired bench serves without a daemon restart."""
+
+    retry_seconds = 10.0
+
+    def __init__(self, name: str, bench_root: Path, threads: int) -> None:
+        self.name = name
+        self.bench_root = bench_root
+        self.threads = threads
+        self.app: ASGIApp | None = None
+        self.finish_requests: Callable[[], None] = lambda: None
+        self.loading = threading.Lock()
+        self.last_attempt = 0.0
+        self.load()
+
+    def load(self) -> None:
+        """Load the Admin. A failure is logged with its traceback, and the Admin stays unloaded."""
+        self.last_attempt = time.monotonic()
+        try:
+            from a2wsgi import WSGIMiddleware
+
+            from admin.backend.app import create_app
+            from admin.backend.central_bootstrap import install_central_bootstrap_watcher
+
+            app = create_app(self.bench_root)
+            install_central_bootstrap_watcher(app, self.bench_root)
+            middleware = WSGIMiddleware(stop_when_client_gone(app), workers=self.threads)
+        except Exception:
+            logger.exception("the Admin of %s failed to load", self.name)
+            return
+        self.finish_requests = middleware.executor.shutdown
+        self.app = DisconnectWatch(middleware)
+
+    @property
+    def is_retry_due(self) -> bool:
+        """Whether the Admin is unloaded and its last load was long enough ago."""
+        return self.app is None and time.monotonic() - self.last_attempt >= self.retry_seconds
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+        # The lock keeps a second request from loading while one already does, off the event loop.
+        if self.is_retry_due and self.loading.acquire(blocking=False):
+            try:
+                await asyncio.to_thread(self.load)
+            finally:
+                self.loading.release()
+        if self.app is None:
+            await send_status(send, 503, b"Admin Unavailable")
+            return
+        await self.app(scope, receive, send)
 
 
 class DisconnectWatch:
@@ -177,17 +229,9 @@ class Listener:
 
     @classmethod
     def for_admin(cls, name: str, bench_root: Path, port: int, threads: int) -> Listener:
-        """A bench's Admin on its loopback port. The Flask app runs on a pool of `threads`."""
-        from a2wsgi import WSGIMiddleware
-
-        from admin.backend.app import create_app
-        from admin.backend.central_bootstrap import install_central_bootstrap_watcher
-
-        app = create_app(bench_root)
-        install_central_bootstrap_watcher(app, bench_root)
-        middleware = WSGIMiddleware(stop_when_client_gone(app), workers=threads)
-        watched = DisconnectWatch(middleware)
-        return cls(f"admin {name}", "127.0.0.1", port, watched, middleware.executor.shutdown)
+        """A bench's Admin on its loopback port, which keeps its listener even when the Admin fails to load."""
+        admin = AdminApp(name, bench_root, threads)
+        return cls(f"admin {name}", "127.0.0.1", port, admin, lambda: admin.finish_requests())
 
     def bind(self) -> socket.socket:
         """A new listening socket on this address."""
@@ -286,6 +330,8 @@ class WebServer:
             lifespan="off",
             ws="none",
             server_header=False,
+            # A request's query string can hold a one-time sign-in token.
+            access_log=False,
             timeout_graceful_shutdown=drain_seconds,
         )
         self.server = uvicorn.Server(config)

@@ -99,20 +99,15 @@ class PilotDaemon:
         return [self.bench_root]
 
     def get_listeners(self, admin_benches: list[tuple[Path, BenchConfig]]) -> list[Listener]:
-        """A listener per Admin.
-
-        An Admin that fails to load, or whose port another Admin has, is logged and left out, so it
-        does not take the others down."""
+        """A listener per Admin. An Admin whose port another Admin has is logged and left out; one that
+        fails to load keeps its listener, which answers 503 until a later load succeeds."""
         listeners: list[Listener] = []
         for path, config in admin_benches:
             port = config.admin.internal_port
             if any(listener.port == port for listener in listeners):
                 logger.error("the Admin of %s is not served: another Admin has port %s", config.name, port)
                 continue
-            try:
-                listeners.append(Listener.for_admin(config.name, path, port, self.admin_threads))
-            except Exception:
-                logger.exception("the Admin of %s failed to load", config.name)
+            listeners.append(Listener.for_admin(config.name, path, port, self.admin_threads))
         return listeners
 
     def start_work(self) -> None:
