@@ -32,12 +32,6 @@ def test_sandboxed_workload_unit_carries_the_directives_in_service() -> None:
     assert "NoNewPrivileges=yes\n" in service
 
 
-def test_admin_unit_is_never_sandboxed() -> None:
-    renderer = SystemdRenderer("b", sandbox_properties=["NoNewPrivileges=yes"])
-
-    assert "NoNewPrivileges" not in renderer.render_admin_service(_definition("admin"), "b-admin.socket")
-
-
 def test_unsandboxed_unit_has_no_directives() -> None:
     assert "NoNewPrivileges" not in SystemdRenderer("b").render(_definition())
 
@@ -336,7 +330,7 @@ def test_control_files_are_read_only_or_hidden_from_workloads() -> None:
     properties = SystemdRenderer.get_sandbox_properties(BENCH, BENCHES)
 
     read_only = next(line for line in properties if line.startswith("BindReadOnlyPaths="))
-    for name in ("services", "nginx", "admin-gunicorn.conf.py", "gunicorn.conf.py"):
+    for name in ("services", "nginx", "gunicorn.conf.py"):
         assert f"-{BENCH}/config/{name}" in read_only
     assert f"-{BENCH}/sites/common_site_config.json" in read_only
     writable = next(line for line in properties if line.startswith("ReadWritePaths="))

@@ -67,6 +67,7 @@ class BenchProduction:
         self._remove_process_manager(production.process_manager)
         self._remove_nginx(on_progress)
         self._persist_production_disabled()
+        self._sync_pilot_daemon(production.process_manager)
         self._report_removed_production(on_progress)
 
     def drop(self, on_progress: Callable[[str], None]) -> None:
@@ -85,6 +86,13 @@ class BenchProduction:
         LegacyBindMount(self.bench.path).remove()
         on_progress(f"Deleting {self.bench.path}...")
         shutil.rmtree(self.bench.path, ignore_errors=True)
+        # A bench still in the setup wizard was not in production, so nothing above took it off the daemon.
+        # Its stopped mark goes too, or a later bench of the same name would start without an Admin.
+        from pilot.core.server.daemon.service import PilotDaemonService
+
+        daemon = PilotDaemonService()
+        daemon.start_admin(name)
+        daemon.sync()
         on_progress(f"\nBench '{name}' dropped.")
 
     def _ensure_dev_bench_stopped(self) -> None:
@@ -178,6 +186,13 @@ class BenchProduction:
             from pilot.managers.processes.supervisor import SupervisorProcessManager
 
             SupervisorProcessManager(self.bench).shutdown()
+
+    def _sync_pilot_daemon(self, process_manager: str) -> None:
+        """Bring the Pilot daemon in line with bench.toml, which is final only now. The daemon runs the task
+        worker of each systemd bench it started with, so a bench that leaves systemd needs a restart."""
+        from pilot.core.server.daemon.service import PilotDaemonService
+
+        PilotDaemonService().sync(restart=process_manager == "systemd")
 
     def _remove_nginx(self, on_progress: Callable[[str], None]) -> None:
         """Remove the nginx config; report a failure without raising."""

@@ -68,6 +68,7 @@ class ProductionSetup:
             apply_telemetry_credential(self.bench, on_progress=on_progress)
             self._setup_monitoring()
             self._persist_production_state()
+            self._sync_pilot_daemon(old_pm)
         except BaseException:
             # A later step failed but the new admin route is already live at the
             # provider; release it so a failed setup leaves no dead external route.
@@ -159,6 +160,14 @@ class ProductionSetup:
             from pilot.managers.processes.systemd import SystemdProcessManager
 
             SystemdProcessManager(self.bench).remove_units()
+
+    def _sync_pilot_daemon(self, old_pm: str | None) -> None:
+        """Bring the Pilot daemon in line with bench.toml, which is final only now. The daemon runs the task
+        worker of each systemd bench it started with, so a bench that leaves systemd needs a restart."""
+        from pilot.core.server.daemon.service import PilotDaemonService
+
+        leaves_systemd = old_pm == "systemd" and self.bench.config.production.process_manager != "systemd"
+        PilotDaemonService().sync(restart=leaves_systemd)
 
     def _setup_monitoring(self) -> None:
         """Install the monitoring, storage and uptime timers."""

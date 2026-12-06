@@ -27,8 +27,11 @@ def test_production_benches_start_the_admin_at_boot_once(tmp_path: Path, monkeyp
     calls: list[str] = []
     monkeypatch.setattr(SystemdProcessManager, "is_configured", lambda self: True)
     monkeypatch.setattr(SystemdProcessManager, "write_config", lambda self: calls.append(f"units:{self.bench.config.name}"))
-    monkeypatch.setattr(SystemdProcessManager, "reload_manager_config", lambda self: None)
-    monkeypatch.setattr(SystemdProcessManager, "enable_admin_at_boot", lambda self: calls.append(f"enable:{self.bench.config.name}"))
+    monkeypatch.setattr(
+        SystemdProcessManager,
+        "install_config",
+        lambda self: calls.append(f"install:{self.bench.config.name}"),
+    )
     root = tmp_path / "benches"
     _bench(root, "one", production=True)
     _bench(root, "two", production=False)
@@ -36,4 +39,4 @@ def test_production_benches_start_the_admin_at_boot_once(tmp_path: Path, monkeyp
     run(root)
     run(root)
 
-    assert calls == ["units:one", "enable:one"]
+    assert calls == ["units:one", "install:one"]

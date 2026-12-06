@@ -6,7 +6,8 @@ PATCH_NAME = Path(__file__).stem
 
 
 def run(benches_root: Path) -> None:
-    """Start the socket-activated Admin at boot, so its worker runs tasks queued before a reboot."""
+    """Start the Admin at boot, so its worker runs tasks queued before a reboot. The Pilot daemon serves it,
+    and installing the units enables the daemon."""
     from pilot.core.bench import Bench
     from pilot.internal.patch_state import is_applied, mark_applied
     from pilot.managers.processes.systemd import SystemdProcessManager
@@ -20,8 +21,7 @@ def run(benches_root: Path) -> None:
         manager = SystemdProcessManager(bench)
         if bench.config.production.enabled and manager.is_configured():
             manager.write_config()
-            manager.reload_manager_config()
-            manager.enable_admin_at_boot()
+            manager.install_config()
             print(f"Bench '{bench.config.name}' now starts its Admin at boot.")
         mark_applied(bench_dir, PATCH_NAME)
 

@@ -4,6 +4,8 @@ import tomllib
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from pilot.commands.setup.remove_production import RemoveProductionCommand
 from pilot.config import BenchConfig
 from pilot.core.bench import Bench
@@ -46,3 +48,55 @@ def test_remove_disables_keeps_domain(tmp_path: Path) -> None:
     assert data["production"]["enabled"] is False
     assert "process_manager" not in data["production"]
     assert data["admin"]["domain"] == "admin-prod.example.com"
+
+
+@pytest.mark.parametrize(("pm", "restart"), [("systemd", True), ("supervisor", False)])
+def test_remove_syncs_the_pilot_daemon_after_writing_bench_toml(
+    tmp_path: Path, monkeypatch, pm: str, restart: bool
+) -> None:
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    bench = _make_bench(tmp_path, enabled=True, pm=pm)
+    syncs: list[tuple] = []
+
+    def sync(self, restart: bool = False) -> None:
+        production = tomllib.loads((bench.path / "bench.toml").read_text())["production"]
+        syncs.append((production["enabled"], production.get("process_manager"), restart))
+
+    monkeypatch.setattr(PilotDaemonService, "sync", sync)
+    with (
+        patch("pilot.managers.processes.systemd.SystemdProcessManager"),
+        patch("pilot.managers.processes.supervisor.SupervisorProcessManager"),
+        patch("pilot.managers.nginx.NginxManager"),
+    ):
+        RemoveProductionCommand(bench).run()
+
+    assert syncs == [(False, None, restart)]
+
+
+def test_drop_clears_the_stopped_admin_and_syncs_after_the_directory_is_gone(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pilot.core.bench.production import BenchProduction
+    from pilot.core.server.daemon.service import PilotDaemonService
+    from pilot.managers.platform import LegacyBindMount
+
+    bench = _make_bench(tmp_path, enabled=True)
+    monkeypatch.setattr(
+        PilotDaemonService, "_systemctl_env", lambda self: {"XDG_RUNTIME_DIR": str(tmp_path / "run")}
+    )
+    monkeypatch.setattr(BenchProduction, "remove_production", lambda self, on_progress: None)
+    monkeypatch.setattr(BenchProduction, "_release_admin_domain", lambda self: None)
+    monkeypatch.setattr(LegacyBindMount, "remove", lambda self: None)
+    syncs: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(
+        PilotDaemonService,
+        "sync",
+        lambda self: syncs.append((bench.path.exists(), self.is_admin_stopped("prod"))),
+    )
+    PilotDaemonService().stop_admin("prod")
+
+    bench.drop(lambda message: None)
+
+    # A later bench of the same name gets its Admin served.
+    assert syncs == [(False, False)]

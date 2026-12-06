@@ -34,6 +34,22 @@ def _running(bench) -> list[str]:
     return [definition.name for definition in builder.prod_process_definitions()]
 
 
+@pytest.mark.parametrize(("process_manager", "has_admin"), [("systemd", False), ("supervisor", True)])
+def test_only_a_systemd_bench_leaves_its_admin_to_the_daemon(bench, process_manager, has_admin) -> None:
+    bench.config.production.process_manager = process_manager
+
+    assert ("admin" in _running(bench)) is has_admin
+
+
+@pytest.mark.parametrize("admin_enabled", [True, False])
+def test_the_dev_runner_has_the_admin_whenever_it_is_enabled(bench, admin_enabled) -> None:
+    bench.config.production.process_manager = "systemd"
+    bench.config.admin.enabled = admin_enabled
+    builder = ProcessDefinitionBuilder(bench, Path("/usr/bin/python3"), watch_admin_js=False)
+
+    assert ("admin" in [definition.name for definition in builder.process_definitions()]) is admin_enabled
+
+
 def test_runs_the_processes_of_apps_a_site_uses(bench, monkeypatch) -> None:
     assert {"web", "mail-stalwart", "mail-relay"} <= set(_running(bench))
 

@@ -116,7 +116,7 @@ def test_inactive_web_is_left_to_its_socket(bench) -> None:
 def test_restart_keeps_the_web_socket_open(bench, is_running, argv) -> None:
     """A target restart closes the socket too, which resets the requests waiting in it."""
     manager = SystemdProcessManager(bench)
-    names = ["web", "admin", "redis_cache", "redis_queue"]
+    names = ["web", "redis_cache", "redis_queue"]
     definitions = [MagicMock() for _ in names]
     for definition, name in zip(definitions, names, strict=True):
         definition.name = name

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-import shlex
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -169,46 +168,6 @@ class SystemdRenderer(ServiceRenderer):
         if pd.name == "web" and self.database_service:
             lines += f"Requires={self.database_service}\nAfter={self.database_service}\nPartOf={self.database_service}\n"
         return lines
-
-    def render_admin_socket(self, port: int) -> str:
-        """The Admin socket unit."""
-        # No PartOf: admin stays reachable while the workload is stopped.
-        return (
-            f"[Unit]\n"
-            f"Description={self.bench_name} admin (socket)\n\n"
-            f"[Socket]\n"
-            f"ListenStream=127.0.0.1:{port}\n\n"
-            f"[Install]\n"
-            f"WantedBy=default.target\n"
-        )
-
-    def render_admin_service(self, pd: ProcessDefinition, socket_name: str) -> str:
-        """The Admin service unit."""
-        env = _render_env(pd.env)
-        return (
-            f"[Unit]\n"
-            f"Description={self.bench_name} admin\n"
-            f"Requires={socket_name}\n"
-            f"After={socket_name}\n"
-            # A crash loop must not trip the start limit: that fails the socket and
-            # nginx answers 502 until someone resets it.
-            f"StartLimitIntervalSec=0\n\n"
-            f"[Service]\n"
-            f"Type=simple\n"
-            f"WorkingDirectory={pd.working_dir}\n"
-            f"{env}"
-            f"ExecStart={shlex.join(pd.argv)}\n"
-            # Re-activation is via the socket, not a restart loop.
-            f"Restart=no\n"
-            # Signal gunicorn only; never cgroup-kill - tasks run as its children
-            # and must outlive it idle-stopping or restarting its socket.
-            f"KillMode=process\n"
-            f"StandardOutput=append:{pd.log_file}\n"
-            f"StandardError=append:{pd.log_file}.error.log\n\n"
-            # Start at boot to run tasks queued before a reboot.
-            f"[Install]\n"
-            f"WantedBy=default.target\n"
-        )
 
     def render_central_bootstrap(self, python: str, cli_root: str, bench_root: str, log_file: str) -> str:
         """Render the boot-time Central credential service."""

@@ -4,7 +4,7 @@ import json
 import sys
 import tomllib
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -355,3 +355,56 @@ def test_letsencrypt_is_not_required_for_a_fully_proxied_bench(tmp_path: Path) -
     (site_path / "site_config.json").write_text(json.dumps({"ssl": False}))
 
     assert letsencrypt_email_required(bench) is False
+
+
+def _record_daemon_syncs(monkeypatch, bench_toml: Path) -> list[tuple]:
+    """Each Pilot daemon sync, with the production state bench.toml holds when it runs."""
+    from pilot.core.server.daemon.service import PilotDaemonService
+
+    syncs: list[tuple] = []
+
+    def sync(self, restart: bool = False) -> None:
+        production = tomllib.loads(bench_toml.read_text()).get("production", {})
+        syncs.append((production.get("enabled"), production.get("process_manager"), restart))
+
+    monkeypatch.setattr(PilotDaemonService, "sync", sync)
+    return syncs
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "restart"),
+    [(None, "systemd", False), ("supervisor", "systemd", False), ("systemd", "supervisor", True)],
+)
+def test_setup_syncs_the_pilot_daemon_after_writing_bench_toml(
+    tmp_path: Path, monkeypatch, old: str | None, new: str, restart: bool
+) -> None:
+    bench = _make_bench(tmp_path, process_manager=old or "")
+    syncs = _record_daemon_syncs(monkeypatch, bench.path / "bench.toml")
+    steps = [
+        "_require_linux",
+        "_check_sudo_available",
+        "_require_production_inputs",
+        "_check_admin_domain",
+        "_register_admin_domain",
+        "_write_dns_multitenancy",
+        "_migrate_from",
+        "_setup_systemd",
+        "_setup_supervisor",
+        "_start_workload",
+        "_setup_letsencrypt_if_needed",
+        "_build_admin_for_production",
+        "_setup_monitoring",
+        "_release_previous_admin_domain",
+        "_report_summary",
+        "_target_manager",
+    ]
+    for step in steps:
+        monkeypatch.setattr(ProductionSetup, step, lambda self, *args, **kwargs: MagicMock())
+    monkeypatch.setattr(ProductionSetup, "_installed_manager", lambda self: old)
+    monkeypatch.setattr(Bench, "setup_nginx", lambda self, **kwargs: None)
+    monkeypatch.setattr(Bench, "configure_site_embeds", lambda self: None)
+    monkeypatch.setattr("pilot.core.bench.setup.apply_telemetry_credential", lambda bench, **kwargs: None)
+
+    ProductionSetup(bench, process_manager=new).run()
+
+    assert syncs == [(True, new, restart)]
