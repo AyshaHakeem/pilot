@@ -189,7 +189,21 @@ class SystemdProcessManager(SystemdUserMixin, ManagedProcessManager):
 
     @override
     def install_config(self) -> None:
-        """Link and enable the units, and have the Pilot daemon serve the Admin."""
+        """Link and enable the units, then have the Pilot daemon serve the Admin."""
+        self.install_units()
+        self.apply_unit_action("start", UnitGroup.ADMIN)
+
+    @override
+    def start_workload(self) -> None:
+        """Start the workload, then serve the Admin. An Admin request runs this, and the daemon sync, which
+        may restart that daemon, must come last."""
+        self.write_config()
+        self.install_units()
+        self.apply_unit_action("start", UnitGroup.WORKLOAD)
+        self.apply_unit_action("start", UnitGroup.ADMIN)
+
+    def install_units(self) -> None:
+        """Link and enable the bench's units."""
         units = self.link_units()
         self._ensure_linger()
 
@@ -199,9 +213,6 @@ class SystemdProcessManager(SystemdUserMixin, ManagedProcessManager):
         subprocess.run(self._systemctl("reset-failed", *units), capture_output=True, env=env)
         run_command(self._systemctl("enable", self._target_name()), env=env)
         self._enable_central_bootstrap(env)
-        daemon = self.daemon
-        daemon.start_admin(self.bench.config.name)
-        daemon.sync()
         self._activate_sockets(env)
 
     def link_units(self) -> set[str]:
@@ -392,7 +403,7 @@ class SystemdProcessManager(SystemdUserMixin, ManagedProcessManager):
         return result.returncode == 0
 
     def remove_units(self) -> None:
-        """Stop, disable and unlink every unit this bench owns (best-effort), and stop its Admin."""
+        """Stop, disable and unlink every unit this bench owns (best-effort), and mark its Admin stopped."""
         env = self._systemctl_env()
         units = self._installed_bench_units() | {self._target_name()}
         subprocess.run(self._systemctl("stop", self._target_name()), capture_output=True, env=env)
@@ -409,10 +420,8 @@ class SystemdProcessManager(SystemdUserMixin, ManagedProcessManager):
                 except OSError:
                     continue
         subprocess.run(self._systemctl("daemon-reload"), capture_output=True, env=env)
-        # The daemon frees the Admin port now: another process manager may bind it next.
-        daemon = self.daemon
-        daemon.stop_admin(self.bench.config.name)
-        daemon.sync()
+        # The caller syncs the daemon as its last step: the sync may restart the daemon this runs in.
+        self.daemon.stop_admin(self.bench.config.name)
 
     def _unit_name(self, service_name: str) -> str:
         """The unit name of a process."""

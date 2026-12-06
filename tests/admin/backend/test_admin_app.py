@@ -295,10 +295,17 @@ def test_api_benches_create_routes_wizard_at_domain_when_production(tmp_path: Pa
     client = app.test_client()
     client.set_cookie("sid", Session(Bench(current)).issue_session_token()[0])
 
+    steps: list[str] = []
     with (
-        patch("pilot.managers.processes.systemd.SystemdProcessManager.start_admin") as mock_admin,
+        patch(
+            "pilot.managers.processes.systemd.SystemdProcessManager.start_admin",
+            side_effect=lambda: steps.append("admin"),
+        ) as mock_admin,
         patch("pilot.managers.processes.systemd.SystemdProcessManager.apply_unit_action") as mock_apply,
-        patch("pilot.managers.nginx.NginxManager.generate_config") as mock_gen,
+        patch(
+            "pilot.managers.nginx.NginxManager.generate_config",
+            side_effect=lambda **kwargs: steps.append("nginx"),
+        ) as mock_gen,
         patch("pilot.managers.nginx.NginxManager.install_config"),
         patch("pilot.managers.nginx.NginxManager.reload"),
         patch(
@@ -327,6 +334,8 @@ def test_api_benches_create_routes_wizard_at_domain_when_production(tmp_path: Pa
     # nginx routes its domain to it.
     mock_admin.assert_called_once()
     mock_gen.assert_called_once()
+    # The Admin start syncs the Pilot daemon, which may restart the one serving this request, so it goes last.
+    assert steps == ["nginx", "admin"]
     mock_popen.assert_not_called()
     # The workload (web/worker/socketio) needs the venv and framework app that
     # only exist once the wizard's init step runs - starting it now would
@@ -363,6 +372,7 @@ def test_api_benches_create_reports_why_the_admin_did_not_start(tmp_path: Path) 
             "pilot.managers.processes.systemd.SystemdProcessManager.start_admin",
             side_effect=BenchError("the trial unit failed"),
         ),
+        patch("pilot.managers.nginx.NginxManager.publish_config"),
         patch("pilot.core.adapters.domain_provider.DomainRouteProvider.register"),
         patch(
             "pilot.core.adapters.domain_provider.DomainRouteProvider.wildcard_domains",

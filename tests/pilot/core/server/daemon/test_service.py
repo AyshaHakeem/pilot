@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -169,6 +170,19 @@ def test_a_waiting_restart_returns_once_systemd_finished(host: Host) -> None:
     assert host.take_commands() == [["enable", "pilot.service", "pilot.socket"], ["restart", "pilot.service"]]
 
 
+@pytest.mark.parametrize(
+    ("main_pid", "is_current"), [(os.getpid(), True), (1, False)], ids=["daemon", "other"]
+)
+def test_the_current_process_is_the_daemon_only_when_it_is_the_service_main_pid(
+    host: Host, monkeypatch: pytest.MonkeyPatch, main_pid: int, is_current: bool
+) -> None:
+    monkeypatch.setattr(
+        service_module.subprocess, "run", lambda argv, **kwargs: SimpleNamespace(stdout=f"{main_pid}\n")
+    )
+
+    assert PilotDaemonService().is_current_process is is_current
+
+
 def test_a_changed_service_restarts_only_the_service(host: Host) -> None:
     host.benches = [bench("one", 8001)]
     PilotDaemonService().sync()
@@ -223,7 +237,6 @@ def test_sync_removes_both_units_when_nothing_needs_the_daemon(host: Host) -> No
     host.benches = []
 
     PilotDaemonService().sync()
-    PilotDaemonService().remove()
 
     assert host.take_commands() == [
         ["disable", "pilot.socket", "pilot.service"],
@@ -237,7 +250,7 @@ def test_sync_removes_both_units_when_nothing_needs_the_daemon(host: Host) -> No
 @pytest.mark.parametrize(
     ("is_linux", "systemctl"), [(False, "/bin/systemctl"), (True, None)], ids=["macos", "no-systemctl"]
 )
-def test_a_host_without_systemd_has_no_units_to_sync_or_remove(
+def test_a_host_without_systemd_has_no_units_to_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_linux: bool, systemctl: str | None
 ) -> None:
     monkeypatch.setattr(Server, "root", tmp_path)
@@ -247,11 +260,11 @@ def test_a_host_without_systemd_has_no_units_to_sync_or_remove(
     service = PilotDaemonService()
 
     service.sync(restart=True)
-    service.remove()
 
     assert not service.has_systemd
     assert not service.is_needed
     assert not service.is_active
+    assert not service.is_current_process
     assert not (tmp_path / "system").exists()
 
 

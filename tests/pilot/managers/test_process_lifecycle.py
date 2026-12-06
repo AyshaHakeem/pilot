@@ -227,6 +227,7 @@ def test_the_target_config_must_build_before_the_old_manager_stops(
         patch.multiple(ProductionSetup, **dict.fromkeys(steps, MagicMock())),
         patch.object(ProductionSetup, "_installed_manager", return_value=old),
         patch.object(ProductionSetup, "_migrate_from") as migrate,
+        patch.object(ProductionSetup, "admin_startup_settings", (False, False, None)),
         patch.object(bench.config, "validate"),
         patch.object(BenchProcesses, "active_apps", new_callable=PropertyMock, return_value={"mail"}),
         pytest.raises(error),
@@ -240,7 +241,7 @@ def test_systemd_start_links_units_an_upgrade_added(bench) -> None:
     manager = SystemdProcessManager(bench)
     with (
         patch.object(manager, "write_config"),
-        patch.object(manager, "install_config") as install,
+        patch.object(manager, "install_units") as install,
         patch.object(manager, "apply_unit_action"),
     ):
         manager.start_workload()

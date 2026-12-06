@@ -947,7 +947,7 @@ def test_wake_admin_syncs_the_daemon_and_keeps_a_stopped_admin_stopped(
     assert daemon_calls == ["sync:False"]
 
 
-def test_install_config_serves_the_admin_from_the_daemon(
+def test_install_config_serves_the_admin_from_the_daemon_last(
     tmp_path: Path, monkeypatch, daemon_calls: list[str]
 ) -> None:
     mgr = _make_systemd_manager(tmp_path)
@@ -958,8 +958,24 @@ def test_install_config_serves_the_admin_from_the_daemon(
 
     mgr.install_config()
 
-    assert daemon_calls == ["start_admin:test-bench", "sync:False", "sockets"]
+    assert daemon_calls == ["sockets", "start_admin:test-bench", "sync:False"]
     assert not any("admin" in " ".join(argv) for argv in systemctl)
+
+
+def test_start_workload_serves_the_admin_after_the_workload_starts(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
+    mgr = _make_systemd_manager(tmp_path)
+    monkeypatch.setattr(type(mgr), "write_config", lambda self: daemon_calls.append("write"))
+    monkeypatch.setattr(type(mgr), "install_units", lambda self: daemon_calls.append("units"))
+    monkeypatch.setattr(
+        "pilot.managers.processes.systemd.run_command",
+        lambda argv, **kwargs: daemon_calls.append(" ".join(argv[2:])),
+    )
+
+    mgr.start_workload()
+
+    assert daemon_calls == ["write", "units", "start test-bench.target", "start_admin:test-bench", "sync:False"]
 
 
 def test_link_units_reaps_the_old_admin_units(tmp_path: Path, monkeypatch) -> None:
@@ -997,14 +1013,16 @@ def test_link_units_reaps_the_old_admin_units(tmp_path: Path, monkeypatch) -> No
     assert (user_units / "test-bench-web.service").is_symlink()
 
 
-def test_remove_units_stops_the_admin_in_the_daemon(tmp_path: Path, monkeypatch, daemon_calls: list[str]) -> None:
+def test_remove_units_marks_the_admin_stopped_and_leaves_the_sync_to_the_caller(
+    tmp_path: Path, monkeypatch, daemon_calls: list[str]
+) -> None:
     mgr = _make_systemd_manager(tmp_path)
     _no_systemctl(monkeypatch)
     monkeypatch.setattr(type(mgr), "user_unit_dir", tmp_path / "user-units")
 
     mgr.remove_units()
 
-    assert daemon_calls == ["stop_admin:test-bench", "sync:False"]
+    assert daemon_calls == ["stop_admin:test-bench"]
 
 
 def test_supervisor_starts_again_after_a_reboot(tmp_path: Path, monkeypatch) -> None:

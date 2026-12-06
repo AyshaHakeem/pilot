@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import subprocess
 import typing
 from collections.abc import Iterator
@@ -193,13 +194,16 @@ class PilotDaemonService(SystemdUserMixin):
         """Restart the daemon. The socket unit holds the ports, so requests queue meanwhile."""
         self.sync(restart=True)
 
-    def remove(self) -> None:
-        """Stop and remove both units. A no-op on a host without systemd."""
+    @property
+    def is_current_process(self) -> bool:
+        """Whether this process is the daemon, as in an Admin request. It must never wait on its own restart."""
         if not self.has_systemd:
-            return
-        self.unit_dir.mkdir(parents=True, exist_ok=True)
-        with self.lock():
-            self.remove_units()
+            return False
+        command = self._systemctl("show", "--property=MainPID", "--value", self.service_name)
+        result = subprocess.run(
+            command, env=self._systemctl_env(), capture_output=True, text=True, check=False
+        )
+        return result.stdout.strip() == str(os.getpid())
 
     def remove_units(self) -> None:
         """Disable and delete the units, then stop them; the caller holds the lock."""

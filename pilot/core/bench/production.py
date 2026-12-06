@@ -64,36 +64,60 @@ class BenchProduction:
             on_progress(f"Bench {self.bench.config.name} is not deployed to production. Nothing to remove.")
             return
 
-        self._remove_process_manager(production.process_manager)
-        self._remove_nginx(on_progress)
-        self._persist_production_disabled()
-        self._sync_pilot_daemon(production.process_manager)
+        process_manager = production.process_manager
+        self._take_down_production(process_manager, on_progress)
         self._report_removed_production(on_progress)
+        self._sync_pilot_daemon(process_manager)
 
     def drop(self, on_progress: Callable[[str], None]) -> None:
         """Remove production, then delete the bench directory; it must have no sites."""
-        import shutil
-
         name = self.bench.config.name
         self.bench.ensure_no_sites()
-        if not self.bench.config.production.enabled:
+        production = self.bench.config.production
+        # The daemon runs the task worker of a systemd bench, a setup-wizard one included.
+        is_on_daemon = production.process_manager == "systemd"
+        if production.enabled:
+            self._take_down_production(production.process_manager, on_progress)
+        else:
             self._ensure_dev_bench_stopped()
-        self.remove_production(on_progress)
         self._release_admin_domain()
 
         from pilot.managers.platform import LegacyBindMount
 
         LegacyBindMount(self.bench.path).remove()
         on_progress(f"Deleting {self.bench.path}...")
-        shutil.rmtree(self.bench.path, ignore_errors=True)
-        # A bench still in the setup wizard was not in production, so nothing above took it off the daemon.
-        # Its stopped mark goes too, or a later bench of the same name would start without an Admin.
+        self._delete_bench_directory(is_on_daemon)
+        on_progress(f"\nBench '{name}' dropped.")
+
+    def _delete_bench_directory(self, is_on_daemon: bool) -> None:
+        """Delete the bench directory and take the bench off the Pilot daemon, whose task worker for the bench
+        creates tasks/ again while it runs. Outside the daemon the worker goes first; inside it, as in an Admin
+        request, the restart that ends the worker must be the last step."""
+        import shutil
+
         from pilot.core.server.daemon.service import PilotDaemonService
 
         daemon = PilotDaemonService()
-        daemon.start_admin(name)
-        daemon.sync()
-        on_progress(f"\nBench '{name}' dropped.")
+        # A later bench of the same name must not start without an Admin.
+        daemon.start_admin(self.bench.config.name)
+        if daemon.is_current_process:
+            shutil.rmtree(self.bench.path, ignore_errors=True)
+            daemon.sync(restart=is_on_daemon)
+            return
+        # Without bench.toml the restarted daemon no longer lists the bench.
+        (self.bench.path / "bench.toml").unlink(missing_ok=True)
+        try:
+            daemon.sync(restart=is_on_daemon, wait=True)
+        finally:
+            # bench.toml is gone, so Pilot could not drop what a failed sync left.
+            shutil.rmtree(self.bench.path, ignore_errors=True)
+
+    def _take_down_production(self, process_manager: str, on_progress: Callable[[str], None]) -> None:
+        """Remove the process units and nginx config, and save production as off. The caller syncs the
+        Pilot daemon last."""
+        self._remove_process_manager(process_manager)
+        self._remove_nginx(on_progress)
+        self._persist_production_disabled()
 
     def _ensure_dev_bench_stopped(self) -> None:
         """A running `pilot start` (or setup wizard) would outlive its deleted bench."""
@@ -188,8 +212,9 @@ class BenchProduction:
             SupervisorProcessManager(self.bench).shutdown()
 
     def _sync_pilot_daemon(self, process_manager: str) -> None:
-        """Bring the Pilot daemon in line with bench.toml, which is final only now. The daemon runs the task
-        worker of each systemd bench it started with, so a bench that leaves systemd needs a restart."""
+        """Bring the Pilot daemon in line with bench.toml, as the last step: the sync may restart the daemon
+        this runs in. The daemon runs the task worker of each systemd bench it started with, so a bench that
+        leaves systemd needs a restart."""
         from pilot.core.server.daemon.service import PilotDaemonService
 
         PilotDaemonService().sync(restart=process_manager == "systemd")
