@@ -45,9 +45,10 @@ Pilot builds Admin frontends in a separate directory and publishes index.html af
 
 Supported managers are `systemd` and `supervisor`.
 
-A new bench deploys one bench process plus admin and the two redis servers, because
+A new bench deploys one bench process and the two redis servers, because
 `[lite_mode] enabled` is the default. Turn lite mode off and the set becomes web,
-socketio, admin, workers, and redis - see [Lite Mode](configuration.md#lite-mode).
+socketio, workers, and redis - see [Lite Mode](configuration.md#lite-mode).
+With systemd the Admin is not a bench process: [the Pilot daemon](#the-pilot-daemon) serves it. Supervisor runs it as the bench's `admin` program.
 Supervisor also runs a `schedule` process; systemd's worker pool runs the scheduler itself.
 systemd runs one Frappe `worker-pool` per `[[workers]]` group, so each set of queues keeps its own worker count. A bench with one group has one `worker_pool` unit; a bench with more has `worker_pool_<queues>` units, such as `worker_pool_default` and `worker_pool_long`. The pools share one scheduler, because Frappe's scheduler takes a bench-wide lock. A pool unit sets `KillMode=mixed`, so a stop signals only the pool. The pool then stops each worker once, and a worker finishes its running job before it exits. systemd's default sends SIGTERM to every process, and RQ's job process exits at once on SIGTERM, which lost the running job. systemd still kills what remains after the 90-second stop timeout.
 
@@ -184,9 +185,25 @@ To set a fixed cap instead, add `memory_limit_mb` under `[build]` in `bench.toml
 
 Node.js builds get a heap of 75% of the cap through `NODE_OPTIONS=--max-old-space-size`. A `--max-old-space-size` that you set in `NODE_OPTIONS` takes priority.
 
+## The Pilot Daemon
+
+A host with a systemd bench runs one long-running Pilot process, the user unit `pilot.service`. It does three jobs:
+
+- It serves the Admin of every bench whose process manager is systemd, each on its own `127.0.0.1:<admin.internal_port>`. The Flask app runs on uvicorn through a2wsgi, on 4 threads per bench.
+- It runs the task worker of each of those benches. A task is a child process, and the unit sets `KillMode=process`, so a running task outlives a restart and the next process's worker takes it over.
+- It runs the monitor, see [Monitoring](#monitoring).
+
+The socket unit `pilot.socket` holds every Admin port, so requests wait in its queue while the daemon restarts instead of getting a 502. A request reaches the app that owns the socket it arrived on, never by host name or path. Pilot writes both units from the benches on disk whenever that set changes: production setup and removal, a process manager switch, a bench drop, and `pilot start` or `pilot stop`. `pilot stop` takes the bench's Admin port out of the socket unit until `pilot start` or a reboot. The bench's task worker keeps running.
+
+The daemon is always on. To give memory back it starts itself again in place, with the same PID and the same open sockets, after 5000 requests or when 600 seconds passed without a request after at least one. It never does so while a request or a task is active. On a stop it finishes the requests still running before it leaves, within systemd's stop timeout.
+
+Its output goes to `system/logs/pilot.log`, and tracebacks go to `system/logs/pilot.error.log`. Check it with `systemctl --user status pilot.service`. A Pilot upgrade restarts it once, as its last step, to load the new code.
+
+A supervisor bench runs the same process for that bench alone (`python -m pilot.core.server.daemon --bench-root <bench>`): its Admin and its task worker, without the monitor.
+
 ## Monitoring
 
-`pilot setup production` installs `pilot-monitor.service`, one user service for the host. It collects host, database and bench metrics every 10 seconds, and it pings every production site every 15 seconds on a separate thread, so a slow metrics tick does not delay the pings. Its output goes to `system/logs/monitor.log` and `system/logs/monitor.error.log`. The service runs for the life of the host, so a Pilot upgrade restarts it to load the new code. Check it with `systemctl --user status pilot-monitor.service`.
+`pilot setup production` makes sure the Pilot daemon runs. Its monitor collects host, database and bench metrics every 10 seconds, and it pings every production site every 15 seconds on a separate thread, so a slow metrics tick does not delay the pings.
 
 ## Operational Notes
 
