@@ -7,9 +7,17 @@ import pytest
 
 from pilot.core.server.daemon import service as service_module
 from pilot.core.server.daemon.service import PilotDaemonService
+from pilot.exceptions import BenchError
 from pilot.internal.patch_state import is_applied
+from pilot.managers.environment import AdminEnvManager
 from pilot.managers.processes.supervisor import SupervisorProcessManager
-from pilot.patches.move_to_pilot_daemon import PATCH_NAME, run, update_supervisor_admin
+from pilot.patches import move_to_pilot_daemon
+from pilot.patches.move_to_pilot_daemon import (
+    PATCH_NAME,
+    prepare_admin_environment,
+    run,
+    update_supervisor_admin,
+)
 
 _TOML = """[bench]
 name = "{name}"
@@ -73,7 +81,13 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
     monkeypatch.setattr(
         PilotDaemonService,
         "sync",
-        lambda self, restart=False: host.commands.append(["sync", f"restart={restart}"]),
+        lambda self, restart=False, wait=False: host.commands.append(
+            ["sync", f"restart={restart}", f"wait={wait}"]
+        ),
+    )
+    monkeypatch.setattr(PilotDaemonService, "is_active", True)
+    monkeypatch.setattr(
+        move_to_pilot_daemon, "prepare_admin_environment", lambda: host.commands.append(["prepare"])
     )
     return host
 
@@ -102,10 +116,11 @@ def test_the_old_units_stop_before_the_daemon_starts_once(host: Host) -> None:
 
     units = ["pilot-monitor.service", "one-admin.socket", "one-admin.service"]
     assert host.take_commands() == [
+        ["prepare"],
         *([action, unit] for unit in units for action in ("stop", "disable")),
         ["daemon-reload"],
         ["reset-failed", *units],
-        ["sync", "restart=True"],
+        ["sync", "restart=True", "wait=True"],
     ]
     assert list(host.unit_dir.iterdir()) == []
     assert list((host.root / "system" / "monitor").iterdir()) == []
@@ -123,13 +138,13 @@ def test_a_host_that_never_had_the_old_units_only_starts_the_daemon(host: Host) 
 
     run(host.benches_root)
 
-    assert host.take_commands() == [["sync", "restart=False"]]
+    assert host.take_commands() == [["prepare"], ["sync", "restart=False", "wait=True"]]
 
 
 def test_a_run_that_stopped_halfway_finishes_on_the_next(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
     one = host.add_bench("one")
 
-    def fail(self, restart: bool = False) -> None:
+    def fail(self, restart: bool = False, wait: bool = False) -> None:
         raise RuntimeError("daemon-reload failed")
 
     with monkeypatch.context() as failing:
@@ -141,8 +156,36 @@ def test_a_run_that_stopped_halfway_finishes_on_the_next(host: Host, monkeypatch
 
     run(host.benches_root)
 
-    assert host.take_commands() == [["sync", "restart=False"]]
+    assert host.take_commands() == [["prepare"], ["sync", "restart=False", "wait=True"]]
     assert is_applied(one, PATCH_NAME)
+
+
+def test_a_daemon_that_did_not_start_fails_the_patch(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    one = host.add_bench("one")
+    monkeypatch.setattr(PilotDaemonService, "is_active", False)
+
+    with pytest.raises(BenchError, match="pilot.service did not start"):
+        run(host.benches_root)
+
+    assert not is_applied(one, PATCH_NAME)
+
+
+def test_an_admin_environment_that_cannot_run_the_daemon_keeps_the_old_units(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one = host.add_bench("one")
+
+    def fail() -> None:
+        raise BenchError("No module named 'uvicorn'")
+
+    monkeypatch.setattr(move_to_pilot_daemon, "prepare_admin_environment", fail)
+
+    with pytest.raises(BenchError):
+        run(host.benches_root)
+
+    assert host.take_commands() == []
+    assert (host.unit_dir / "one-admin.service").is_symlink()
+    assert not is_applied(one, PATCH_NAME)
 
 
 def test_a_host_without_benches_loses_the_old_monitor_unit(host: Host) -> None:
@@ -151,7 +194,10 @@ def test_a_host_without_benches_loses_the_old_monitor_unit(host: Host) -> None:
     run(host.benches_root)
     run(host.benches_root)
 
-    assert host.take_commands()[-2:] == [["reset-failed", "pilot-monitor.service"], ["sync", "restart=True"]]
+    assert host.take_commands()[-2:] == [
+        ["reset-failed", "pilot-monitor.service"],
+        ["sync", "restart=True", "wait=True"],
+    ]
 
 
 def test_a_host_without_systemd_is_left_alone(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -160,13 +206,16 @@ def test_a_host_without_systemd_is_left_alone(host: Host, monkeypatch: pytest.Mo
 
     run(host.benches_root)
 
-    assert host.take_commands() == [["sync", "restart=False"]]
+    assert host.take_commands() == [["sync", "restart=False", "wait=True"]]
     assert (one / "config" / "admin-gunicorn.conf.py").exists()
     assert is_applied(one, PATCH_NAME)
 
 
-def test_a_supervisor_bench_gets_the_new_admin_command(host: Host, supervisor: list[str]) -> None:
-    old = host.add_bench("old", process_manager="supervisor")
+@pytest.mark.parametrize("enabled", [True, False], ids=["in production", "in its setup wizard"])
+def test_a_supervisor_bench_gets_the_new_admin_command(
+    host: Host, supervisor: list[str], enabled: bool
+) -> None:
+    old = host.add_bench("old", process_manager="supervisor", enabled=enabled)
     add_supervisor_config(old)
 
     run(host.benches_root)
@@ -177,14 +226,14 @@ def test_a_supervisor_bench_gets_the_new_admin_command(host: Host, supervisor: l
 
 
 @pytest.mark.parametrize(
-    ("process_manager", "enabled", "has_supervisor_config"),
-    [("systemd", True, True), ("supervisor", False, True), ("supervisor", True, False)],
-    ids=["systemd bench", "not in production", "no supervisor config"],
+    ("process_manager", "has_supervisor_config"),
+    [("systemd", True), ("", True), ("supervisor", False)],
+    ids=["systemd bench", "development bench", "no supervisor config"],
 )
 def test_another_bench_keeps_its_admin_files(
-    host: Host, supervisor: list[str], process_manager: str, enabled: bool, has_supervisor_config: bool
+    host: Host, supervisor: list[str], process_manager: str, has_supervisor_config: bool
 ) -> None:
-    bench_dir = host.add_bench("one", process_manager=process_manager, enabled=enabled)
+    bench_dir = host.add_bench("one", process_manager=process_manager)
     if has_supervisor_config:
         add_supervisor_config(bench_dir)
 
@@ -192,3 +241,33 @@ def test_another_bench_keeps_its_admin_files(
 
     assert supervisor == []
     assert (bench_dir / "config" / "admin-gunicorn.conf.py").exists()
+
+
+def write_python(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("body", "is_ready"),
+    [('exec python3 "$@"', True), ("echo \"No module named 'uvicorn'\" >&2; exit 1", False)],
+    ids=["imports the daemon", "lacks uvicorn"],
+)
+def test_the_admin_environment_must_import_the_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, is_ready: bool
+) -> None:
+    import sys
+
+    installs: list[Path] = []
+    python = write_python(tmp_path / "bin" / "python", body.replace("python3", sys.executable))
+    monkeypatch.setattr(AdminEnvManager, "python", python)
+    monkeypatch.setattr(AdminEnvManager, "ensure", lambda self: installs.append(self.venv_path))
+
+    if is_ready:
+        prepare_admin_environment()
+    else:
+        with pytest.raises(BenchError, match="No module named 'uvicorn'"):
+            prepare_admin_environment()
+    assert len(installs) == 1
